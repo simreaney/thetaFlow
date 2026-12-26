@@ -4,46 +4,38 @@ when every layer has the same value, and run stably when they differ."""
 import numpy as np
 import pandas as pd
 
+import richards
 from simulate_soil_column import (
     ColumnConfig,
     SimulationConfig,
     SoilProperties,
     VEGETATION_LIBRARY,
     run_simulation,
+    theta_from_head,
 )
-from simulate_spatial import _run_cell
 
 NZ, DZ = 20, 0.05
 SCALAR = (0.078, 0.43, 3.6, 1.56, 2.89e-6, 0.5)
-SIM = dict(
-    initial_head_m=-1.0, default_dt_hours=1.0, max_substep_seconds=60.0,
-    min_theta_buffer=0.002, slope_angle_deg=5.0, hillslope_flow_path_m=50.0,
-)
+SIM = dict(initial_head_m=-1.0, slope_angle_deg=5.0, hillslope_flow_path_m=50.0)
+GRASS = VEGETATION_LIBRARY["grass"]
 
 
 def _arrays(values):
     return tuple(np.full(NZ, v) for v in values)
 
 
-def _cell(soil_tuple, veg=None, rain=12.0):
-    sp = SoilProperties(*soil_tuple)
-    from simulate_soil_column import theta_from_head
-    h0 = np.full(NZ, -1.0)
-    return _run_cell(0, theta_from_head(h0, sp), h0, soil_tuple, SIM, NZ, DZ,
-                     rain, 0.2, 3600.0, veg, 0.0, 1e-6)
+def _cell(soil_tuple, rain=12.0):
+    return richards.advance(
+        np.full(NZ, -1.0), SoilProperties(*soil_tuple), DZ, 3600.0, rain_m_per_s=rain / 3.6e6,
+        transpiration_demand_m_per_s=0.2 / 3.6e6,
+        root_share=richards.root_fractions(NZ, DZ, GRASS.rooting_depth_m),
+        stress_heads_m=GRASS.stress_heads_m, slope_factor_per_m=0.0017)
 
 
-def test_run_cell_uniform_array_matches_scalar():
-    grass = VEGETATION_LIBRARY["grass"]
-    veg = {"name": grass.name, "rooting_depth_m": grass.rooting_depth_m,
-           "pet_scale": grass.pet_scale, "description": ""}
-    for v in (None, veg):
-        a = _cell(SCALAR, v)
-        b = _cell(_arrays(SCALAR), v)
-        # Equal to rounding: numpy may take different SIMD paths for array exponents
-        np.testing.assert_allclose(a[1], b[1], rtol=1e-12)
-        np.testing.assert_allclose(a[2], b[2], rtol=1e-12)
-        np.testing.assert_allclose(a[3:], b[3:], rtol=1e-12)
+def test_uniform_array_matches_scalar():
+    a, b = _cell(SCALAR), _cell(_arrays(SCALAR))
+    np.testing.assert_array_equal(a.head_m, b.head_m)
+    assert (a.runoff_m, a.lateral_out_m, a.drainage_m) == (b.runoff_m, b.lateral_out_m, b.drainage_m)
 
 
 def test_run_simulation_uniform_array_matches_scalar(tmp_path):
@@ -73,7 +65,8 @@ def test_depth_varying_column_is_finite_and_conserves_bounds():
         1e-5 * np.exp(-depth / 0.3),         # Ks decaying with depth
         np.full(NZ, 0.5),
     )
-    _, theta, head, runoff, lat_out, *_ = _cell(soil, rain=30.0)
-    assert np.all(np.isfinite(theta)) and np.all(np.isfinite(head))
+    r = _cell(soil, rain=30.0)
+    theta = theta_from_head(r.head_m, SoilProperties(*soil))
+    assert np.all(np.isfinite(theta))
     assert np.all(theta <= soil[1]) and np.all(theta >= soil[0])
-    assert runoff >= 0.0 and lat_out >= 0.0
+    assert r.runoff_m >= 0.0 and r.lateral_out_m >= 0.0

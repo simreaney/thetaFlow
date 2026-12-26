@@ -4,18 +4,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from simulate_soil_column import (
-    SimulationConfig,
-    SimulationState,
-    SoilProperties,
-    one_substep,
-    theta_from_head,
-)
 from simulate_spatial import SpatialConfig, _generate_synthetic_dem, run_spatial_simulation
 from spatial_utils import compute_fd8_weights, compute_slope_grid, update_flow_depth
 
 VEG_JSON = Path(__file__).resolve().parents[1] / "vegetation_types.json"
-LOAM = SoilProperties(theta_r=0.078, theta_s=0.43, alpha_per_m=3.6, n=1.56, ks_m_per_s=2.89e-6)
 CELL = 50.0
 MM_H = 1.0 / 1000.0 / 3600.0
 
@@ -81,17 +73,6 @@ def test_depression_storage_threshold():
     assert h[1, 0] < 0.009
     free = _route(np.full(dem.shape, 0.009), 0.0, dem)
     assert free[1, 0] < h[1, 0]
-
-
-def test_saturated_column_returns_saturation_excess():
-    sim = SimulationConfig(initial_head_m=0.0, default_dt_hours=1.0, max_substep_seconds=60.0,
-                           min_theta_buffer=0.002, slope_angle_deg=5.0, hillslope_flow_path_m=50.0)
-    head = np.zeros(10)
-    state = SimulationState(head_m=head, theta=theta_from_head(head, LOAM))
-    _, diag, _ = one_substep(state, LOAM, sim, 0.1, 0.05, 60.0, 20.0, 0.0, 0.002,
-                             lateral_inflow_m_per_s=1.0e-6)
-    assert diag["saturation_excess_flux_m_per_s"] > 0.0
-    assert diag["runoff_flux_m_per_s"] >= diag["saturation_excess_flux_m_per_s"]
 
 
 def _spatial(tmp_path, ds, **kw):

@@ -22,20 +22,18 @@ FORCING = pd.DataFrame({
 
 @pytest.mark.parametrize("veg", [None, "grass", "bare_soil"])
 def test_column_csv_balance_closes(tmp_path, veg):
-    sim = SimulationConfig(initial_head_m=-1.0, default_dt_hours=1.0, max_substep_seconds=60.0,
-                           min_theta_buffer=0.002, slope_angle_deg=5.0, hillslope_flow_path_m=20.0)
+    sim = SimulationConfig(initial_head_m=-1.0, slope_angle_deg=5.0, hillslope_flow_path_m=20.0)
     run_simulation(LOAM, ColumnConfig(20, 0.05), sim, FORCING.copy(), tmp_path,
                    vegetation=VEGETATION_LIBRARY[veg] if veg else None)
     d = pd.read_csv(tmp_path / "water_balance_diagnostics.csv")
     residual = (d.rainfall_mm_h - d.aet_mm_h - d.runoff_mm_h - d.bottom_drainage_mm_h
                 - d.lateral_throughflow_mm_h) * d.duration_hours - d.storage_change_mm
-    np.testing.assert_allclose(residual, 0.0, atol=1e-3)
-    np.testing.assert_allclose(d.balance_error_mm, 0.0, atol=1e-3)
+    np.testing.assert_allclose(residual, 0.0, atol=1e-4)
+    np.testing.assert_allclose(d.balance_error_mm, 0.0, atol=1e-4)
 
 
 def test_bare_soil_uses_its_pet_scale(tmp_path):
-    sim = SimulationConfig(initial_head_m=-0.5, default_dt_hours=1.0, max_substep_seconds=60.0,
-                           min_theta_buffer=0.002, slope_angle_deg=0.0)
+    sim = SimulationConfig(initial_head_m=-0.5, slope_angle_deg=0.0)
     forcing = pd.DataFrame({"rainfall_mm_h": [0.0] * 3, "pet_mm_h": [0.2] * 3, "dt_seconds": [3600.0] * 3})
     run_simulation(LOAM, ColumnConfig(20, 0.05), sim, forcing, tmp_path,
                    vegetation=VEGETATION_LIBRARY["bare_soil"])
@@ -54,7 +52,7 @@ def test_spatial_balance_closes(tmp_path):
         render_animations=False,
     )
     d = res["diagnostics"]
-    np.testing.assert_allclose(d["balance_error_mm"], 0.0, atol=1e-3)
+    np.testing.assert_allclose(d["balance_error_mm"], 0.0, atol=1e-4)
     assert d["rainfall_mm"].sum() == pytest.approx(70.0)
     assert d["soil_et_mm"].sum() > 0.0 and d["drainage_mm"].sum() > 0.0
 

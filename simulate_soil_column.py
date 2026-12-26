@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Richards-equation soil column simulation for a 1D vertical soil column."""
+"""Richards-equation soil column simulation for a 1D vertical soil column.
+
+The numerics live in :mod:`richards`; this module holds the soil, vegetation
+and forcing definitions, the 1-D driver and its command line.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 import pandas as pd
+
+import richards
 
 
 @dataclass
@@ -24,10 +30,28 @@ class VegetationType:
     pet_scale: float = 1.0
     # Optional short description
     description: str = ""
+    # Share of the demand met by transpiration when the plant has roots; the
+    # rest is evaporation from the soil surface.
+    canopy_cover: float = 1.0
+    # Water-stress heads (m) of Feddes et al. (1978).  Uptake is zero wetter than
+    # the 1st (waterlogging), full between the 2nd and 3rd, and falls to zero at
+    # the 4th (wilting).  Equal 1st and 2nd values switch waterlogging stress off.
+    stress_heads_m: tuple[float, float, float, float] = (-0.1, -0.25, -5.0, -150.0)
+
+    def split_demand(self, pet: float) -> tuple[float, float]:
+        """Split PET into (transpiration, soil evaporation) demand."""
+        demand = max(pet, 0.0) * self.pet_scale
+        if self.rooting_depth_m <= 0.0:
+            return 0.0, demand
+        return demand * self.canopy_cover, demand * (1.0 - self.canopy_cover)
 
 
 # ---------------------------------------------------------------------------
 # Built-in vegetation library
+#
+# Stress heads for crops follow the tables of Wesseling et al. (1991) and Taylor
+# & Ashcroft (1972) distributed with HYDRUS, using the low-demand value for the
+# start of drought stress.  Woodland and moorland values are generic estimates.
 # ---------------------------------------------------------------------------
 VEGETATION_LIBRARY: dict[str, VegetationType] = {
     "grass": VegetationType(
@@ -35,54 +59,63 @@ VEGETATION_LIBRARY: dict[str, VegetationType] = {
         rooting_depth_m=0.30,
         pet_scale=1.0,
         description="Short managed or natural grass sward.",
+        stress_heads_m=(-0.1, -0.25, -8.0, -80.0),
     ),
     "broadleaf_woodland": VegetationType(
         name="broadleaf_woodland",
         rooting_depth_m=1.50,
         pet_scale=1.1,
         description="Deciduous broadleaf trees (oak, ash, beech, etc.).",
+        stress_heads_m=(-0.1, -0.25, -10.0, -150.0),
     ),
     "coniferous_woodland": VegetationType(
         name="coniferous_woodland",
         rooting_depth_m=1.20,
         pet_scale=1.05,
         description="Evergreen coniferous plantation or native forest.",
+        stress_heads_m=(-0.1, -0.25, -10.0, -150.0),
     ),
     "moorland": VegetationType(
         name="moorland",
         rooting_depth_m=0.20,
         pet_scale=0.7,
         description="Upland heath and blanket bog dominated by heather and sedge.",
+        stress_heads_m=(0.0, 0.0, -5.0, -150.0),
     ),
     "wheat": VegetationType(
         name="wheat",
         rooting_depth_m=1.00,
         pet_scale=1.0,
         description="Winter or spring wheat cereal crop.",
+        stress_heads_m=(0.0, -0.01, -9.0, -160.0),
     ),
     "maize": VegetationType(
         name="maize",
         rooting_depth_m=1.20,
         pet_scale=1.15,
         description="Silage or grain maize.",
+        stress_heads_m=(-0.15, -0.3, -6.0, -80.0),
     ),
     "oilseed_rape": VegetationType(
         name="oilseed_rape",
         rooting_depth_m=0.90,
         pet_scale=1.0,
         description="Winter oilseed rape (canola).",
+        stress_heads_m=(-0.1, -0.25, -6.0, -150.0),
     ),
     "sugar_beet": VegetationType(
         name="sugar_beet",
         rooting_depth_m=1.00,
         pet_scale=1.0,
         description="Sugar beet root crop.",
+        stress_heads_m=(-0.1, -0.25, -6.0, -160.0),
     ),
     "potato": VegetationType(
         name="potato",
         rooting_depth_m=0.60,
         pet_scale=1.05,
         description="Potato tuber crop.",
+        stress_heads_m=(-0.1, -0.25, -6.0, -160.0),
     ),
     "bare_soil": VegetationType(
         name="bare_soil",
@@ -119,11 +152,6 @@ class SoilProperties:
         return 1.0 - 1.0 / self.n
 
 
-def _surface(value):
-    """Return the top-layer value of a scalar or per-layer soil property."""
-    return float(np.ravel(value)[0])
-
-
 @dataclass
 class ColumnConfig:
     nz: int
@@ -132,23 +160,52 @@ class ColumnConfig:
 
 @dataclass
 class SimulationConfig:
-    initial_head_m: float
-    default_dt_hours: float
-    max_substep_seconds: float
-    min_theta_buffer: float
-    max_dtheta_per_substep: float = 0.002
-    min_substep_seconds: float = 1.0
-    green_ampt_wetting_front_suction_m: float = 0.11
-    slope_angle_deg: float = 6.0
-    hillslope_flow_path_m: float = 1.0
+    initial_head_m: float = -1.0
+    default_dt_hours: float = 1.0
+    max_substep_seconds: float = 900.0
+    # Largest moisture change aimed for per sub-step; smaller is more accurate
+    max_dtheta_per_substep: float = 0.01
+    min_substep_seconds: float = 1.0e-3
+    slope_angle_deg: float = 0.0
+    hillslope_flow_path_m: float = 50.0
+    # Base of the column: "free_drainage", "no_flow", "water_table" (needs
+    # water_table_depth_m) or "limited_drainage" (needs base_conductivity_m_per_s)
+    lower_boundary: str = "free_drainage"
+    water_table_depth_m: Optional[float] = None
+    base_conductivity_m_per_s: Optional[float] = None
+    # Water that can stand on the surface before it runs off
+    max_ponding_m: float = 0.0
+    specific_storage_per_m: float = 1.0e-4
+    # Start at rest above and below this water table instead of at initial_head_m
+    initial_water_table_depth_m: Optional[float] = None
     latitude: Optional[float] = None
     longitude: Optional[float] = None
+    # Accepted so that older configuration files still load.  The implicit
+    # solver derives infiltration and evaporation limits from the soil physics.
+    min_theta_buffer: Optional[float] = None
+    green_ampt_wetting_front_suction_m: Optional[float] = None
 
+    def initial_heads(self, depth_m: np.ndarray) -> np.ndarray:
+        if self.initial_water_table_depth_m is not None:
+            return np.asarray(depth_m, float) - self.initial_water_table_depth_m
+        return np.full(len(depth_m), float(self.initial_head_m))
 
-@dataclass
-class SimulationState:
-    head_m: np.ndarray
-    theta: np.ndarray
+    def boundary_value(self, column_depth_m: float) -> float:
+        """Number the solver needs for the chosen lower boundary."""
+        if self.lower_boundary not in richards.LOWER_BOUNDARIES:
+            raise ValueError(
+                f"Unknown lower_boundary {self.lower_boundary!r}; "
+                f"choose from {', '.join(richards.LOWER_BOUNDARIES)}."
+            )
+        if self.lower_boundary == "water_table":
+            if self.water_table_depth_m is None:
+                raise ValueError("lower_boundary 'water_table' needs water_table_depth_m.")
+            return column_depth_m - self.water_table_depth_m
+        if self.lower_boundary == "limited_drainage":
+            if self.base_conductivity_m_per_s is None or self.base_conductivity_m_per_s < 0.0:
+                raise ValueError("lower_boundary 'limited_drainage' needs base_conductivity_m_per_s >= 0.")
+            return self.base_conductivity_m_per_s
+        return 0.0
 
 
 def effective_saturation_from_head(head_m: np.ndarray, soil: SoilProperties) -> np.ndarray:
@@ -285,7 +342,7 @@ def build_porosity_profile(
         porosity_df["porosity"].to_numpy(),
     )
     # Ensure theta_s remains physically larger than theta_r
-    theta_s_profile = np.maximum(theta_s_profile, soil.theta_r + 1.0e-4)
+    theta_s_profile = np.maximum(theta_s_profile, np.asarray(soil.theta_r) + 1.0e-4)
     return theta_s_profile
 
 
@@ -331,248 +388,8 @@ def read_forcing(forcing_csv: Path, default_dt_hours: float) -> pd.DataFrame:
 
 
 def build_column_geometry(nz: int, dz_m: float) -> tuple[np.ndarray, np.ndarray]:
-    column_nodes = np.arange(nz) * 2
-    depth_m = np.arange(nz, dtype=float) * dz_m
-    return column_nodes, depth_m
-
-
-def _root_uptake_sink(
-    theta: np.ndarray,
-    soil: SoilProperties,
-    depth_m: np.ndarray,
-    dz_m: float,
-    pet_flux: float,
-    veg: Optional[VegetationType],
-    min_theta_buffer: float,
-) -> np.ndarray:
-    """Return a per-layer root-water-uptake sink rate (m³/m³/s, positive = removal).
-
-    When vegetation is provided, ET demand is distributed uniformly over the
-    rooted layers proportional to available water.  When no vegetation is given
-    the old surface-only behaviour is preserved (caller subtracts from the
-    surface flux directly and this function returns zeros).
-    """
-    n = theta.size
-    sink = np.zeros(n)
-
-    if veg is None or veg.rooting_depth_m <= 0.0:
-        return sink
-
-    effective_pet = pet_flux * veg.pet_scale
-    if effective_pet <= 0.0:
-        return sink
-
-    # Identify rooted layers (node centres within rooting depth)
-    in_root_zone = depth_m <= veg.rooting_depth_m
-    if not np.any(in_root_zone):
-        return sink
-
-    # Available water above wilting-point buffer in each layer (m/s equivalent)
-    avail = np.maximum(theta - (soil.theta_r + min_theta_buffer), 0.0)
-    avail_root = avail * in_root_zone
-    total_avail = float(np.sum(avail_root) * dz_m)
-
-    if total_avail <= 0.0:
-        return sink
-
-    # Distribute demand proportionally to available water in each rooted layer
-    actual_et_flux = min(effective_pet, total_avail / 1.0)  # cap at available
-    weights = avail_root / (np.sum(avail_root) + 1.0e-30)
-    sink = weights * actual_et_flux / dz_m  # m³/m³/s per layer
-    return sink
-
-
-def one_substep(
-    state: SimulationState,
-    soil: SoilProperties,
-    sim: SimulationConfig,
-    cumulative_infiltration_m: float,
-    dz_m: float,
-    dt_s: float,
-    rainfall_mm_h: float,
-    pet_mm_h: float,
-    min_theta_buffer: float,
-    depth_m: Optional[np.ndarray] = None,
-    vegetation: Optional[VegetationType] = None,
-    theta_s_profile: Optional[np.ndarray] = None,
-    lateral_inflow_m_per_s: float = 0.0,
-) -> tuple[SimulationState, dict[str, float], float]:
-    theta = state.theta.copy()
-    head_m = state.head_m.copy()
-
-    rain_flux = rainfall_mm_h / 1000.0 / 3600.0
-    pet_flux = max(pet_mm_h, 0.0) / 1000.0 / 3600.0
-
-    n = theta.size
-
-    # Effective theta_s per layer (scalar fallback when no profile provided)
-    theta_s_eff = theta_s_profile if theta_s_profile is not None else np.broadcast_to(soil.theta_s, (n,))
-
-    if vegetation is not None and vegetation.rooting_depth_m > 0.0 and depth_m is not None:
-        # Root-zone uptake: distributed across layers; no surface-only ET deduction
-        aet_sink = _root_uptake_sink(
-            theta, soil, depth_m, dz_m, pet_flux, vegetation, min_theta_buffer
-        )
-        # Total AET flux for diagnostics (m/s equivalent)
-        aet_flux = float(np.sum(aet_sink) * dz_m)
-        surface_et_flux = 0.0
-    else:
-        # Surface-layer evaporation, scaled for the cover type (e.g. bare soil)
-        if vegetation is not None:
-            pet_flux *= vegetation.pet_scale
-        available_evap = max((theta[0] - (_surface(soil.theta_r) + min_theta_buffer)) * dz_m / dt_s, 0.0)
-        aet_flux = min(pet_flux, available_evap)
-        surface_et_flux = aet_flux
-        aet_sink = np.zeros(n)
-
-    conductivity = hydraulic_conductivity(head_m, soil)
-    theta_deficit = max(float(theta_s_eff[0]) - theta[0], 1.0e-6)
-    cumulative_for_capacity = max(cumulative_infiltration_m, 1.0e-6)
-    ks_surface = _surface(soil.ks_m_per_s)
-    infiltration_capacity_flux = ks_surface * (
-        1.0 + (sim.green_ampt_wetting_front_suction_m * theta_deficit) / cumulative_for_capacity
-    )
-    infiltration_capacity_flux = max(infiltration_capacity_flux, ks_surface)
-    infiltration_flux = min(rain_flux, infiltration_capacity_flux)
-    runoff_flux = max(rain_flux - infiltration_flux, 0.0)
-    net_downward_flux = infiltration_flux - surface_et_flux
-    cumulative_infiltration_m_new = cumulative_infiltration_m + infiltration_flux * dt_s
-
-    q_upward = np.zeros(n + 1)
-
-    q_upward[0] = -net_downward_flux
-
-    for j in range(1, n):
-        top = j - 1
-        bottom = j
-        k_int = 0.5 * (conductivity[top] + conductivity[bottom])
-        dh_dz = (head_m[top] - head_m[bottom]) / dz_m
-        q_upward[j] = -k_int * (dh_dz + 1.0)
-
-    q_upward[n] = -conductivity[-1]
-
-    vertical_dtheta_rate = (q_upward[1:] - q_upward[:-1]) / dz_m
-
-    # Represent lateral throughflow for a hillslope block as gravity-driven flow along slope.
-    slope_angle_rad = np.deg2rad(sim.slope_angle_deg)
-    lateral_flux_layers = conductivity * np.sin(slope_angle_rad)
-    lateral_sink_rate = lateral_flux_layers / max(sim.hillslope_flow_path_m, 1.0e-9)
-
-    # Handle subsurface lateral inflow
-    lateral_source_rate = np.zeros(n)
-    if lateral_inflow_m_per_s > 0:
-        total_flux_out_vol = np.sum(lateral_flux_layers) * dz_m / max(sim.hillslope_flow_path_m, 1.0e-9)
-        if total_flux_out_vol > 1e-12:
-            # Distribute inflow proportionally to the same flux weights as the sink
-            lateral_source_rate = (lateral_inflow_m_per_s / total_flux_out_vol) * lateral_sink_rate
-        else:
-            # Fallback to uniform distribution across layers
-            lateral_source_rate[:] = lateral_inflow_m_per_s / (n * dz_m)
-
-    theta_new = theta + dt_s * (vertical_dtheta_rate - lateral_sink_rate + lateral_source_rate - aet_sink)
-    # Water that cannot be stored once a layer saturates (e.g. lateral inflow
-    # into a saturated valley-bottom column) returns to the surface as
-    # saturation-excess runoff instead of being lost.
-    theta_max = theta_s_eff - 1.0e-8
-    saturation_excess_flux = float(np.sum(np.maximum(theta_new - theta_max, 0.0)) * dz_m / dt_s)
-    runoff_flux += saturation_excess_flux
-    theta_new = np.clip(theta_new, soil.theta_r + 1.0e-8, theta_max)
-    head_new = head_from_theta(theta_new, soil, theta_s_profile=theta_s_profile)
-
-    lateral_throughflow_flux = float(np.sum(lateral_flux_layers) * dz_m / max(sim.hillslope_flow_path_m, 1.0e-9))
-
-    diagnostics = {
-        "rain_flux_m_per_s": rain_flux,
-        "pet_flux_m_per_s": pet_flux,
-        "aet_flux_m_per_s": aet_flux,
-        "infiltration_flux_m_per_s": infiltration_flux,
-        "runoff_flux_m_per_s": runoff_flux,
-        "saturation_excess_flux_m_per_s": saturation_excess_flux,
-        "infiltration_capacity_flux_m_per_s": infiltration_capacity_flux,
-        "cumulative_infiltration_m": cumulative_infiltration_m_new,
-        "surface_net_downward_flux_m_per_s": net_downward_flux,
-        "bottom_downward_flux_m_per_s": -q_upward[n],
-        "lateral_throughflow_flux_m_per_s": lateral_throughflow_flux,
-    }
-
-    return SimulationState(head_m=head_new, theta=theta_new), diagnostics, cumulative_infiltration_m_new
-
-
-def estimate_stable_dt_seconds(
-    state: SimulationState,
-    soil: SoilProperties,
-    sim: SimulationConfig,
-    cumulative_infiltration_m: float,
-    dz_m: float,
-    rainfall_mm_h: float,
-    pet_mm_h: float,
-    min_theta_buffer: float,
-    max_dtheta_per_substep: float,
-    max_dt_seconds: float,
-    min_dt_seconds: float,
-    depth_m: Optional[np.ndarray] = None,
-    vegetation: Optional[VegetationType] = None,
-    theta_s_profile: Optional[np.ndarray] = None,
-) -> float:
-    theta = state.theta
-    head_m = state.head_m
-
-    rain_flux = rainfall_mm_h / 1000.0 / 3600.0
-    pet_flux = max(pet_mm_h, 0.0) / 1000.0 / 3600.0
-
-    theta_s_eff = theta_s_profile if theta_s_profile is not None else np.broadcast_to(soil.theta_s, (theta.size,))
-
-    if vegetation is not None and vegetation.rooting_depth_m > 0.0 and depth_m is not None:
-        aet_sink = _root_uptake_sink(
-            theta, soil, depth_m, dz_m, pet_flux, vegetation, min_theta_buffer
-        )
-        surface_et_flux = 0.0
-    else:
-        if vegetation is not None:
-            pet_flux *= vegetation.pet_scale
-        available_evap_rate = max(
-            (theta[0] - (_surface(soil.theta_r) + min_theta_buffer)) * dz_m / max_dt_seconds, 0.0
-        )
-        aet_flux_surface = min(pet_flux, available_evap_rate)
-        surface_et_flux = aet_flux_surface
-        aet_sink = np.zeros(theta.size)
-
-    conductivity = hydraulic_conductivity(head_m, soil)
-    theta_deficit = max(float(theta_s_eff[0]) - theta[0], 1.0e-6)
-    cumulative_for_capacity = max(cumulative_infiltration_m, 1.0e-6)
-    ks_surface = _surface(soil.ks_m_per_s)
-    infiltration_capacity_flux = ks_surface * (
-        1.0 + (sim.green_ampt_wetting_front_suction_m * theta_deficit) / cumulative_for_capacity
-    )
-    infiltration_capacity_flux = max(infiltration_capacity_flux, ks_surface)
-    infiltration_flux = min(rain_flux, infiltration_capacity_flux)
-    net_downward_flux = infiltration_flux - surface_et_flux
-
-    n = theta.size
-    q_upward = np.zeros(n + 1)
-    q_upward[0] = -net_downward_flux
-
-    for j in range(1, n):
-        top = j - 1
-        bottom = j
-        k_int = 0.5 * (conductivity[top] + conductivity[bottom])
-        dh_dz = (head_m[top] - head_m[bottom]) / dz_m
-        q_upward[j] = -k_int * (dh_dz + 1.0)
-
-    q_upward[n] = -conductivity[-1]
-
-    vertical_dtheta_rate = (q_upward[1:] - q_upward[:-1]) / dz_m
-    slope_angle_rad = np.deg2rad(sim.slope_angle_deg)
-    lateral_flux_layers = conductivity * np.sin(slope_angle_rad)
-    lateral_sink_rate = lateral_flux_layers / max(sim.hillslope_flow_path_m, 1.0e-9)
-    dtheta_rate = vertical_dtheta_rate - lateral_sink_rate - aet_sink
-    max_abs_rate = float(np.max(np.abs(dtheta_rate)))
-
-    if max_abs_rate <= 1.0e-15:
-        return max_dt_seconds
-
-    dt_limit = max_dtheta_per_substep / max_abs_rate
-    return float(np.clip(dt_limit, min_dt_seconds, max_dt_seconds))
+    """Return layer indices and the depth of each layer centre (m)."""
+    return np.arange(nz), richards.layer_centres(nz, dz_m)
 
 
 def run_simulation(
@@ -580,28 +397,27 @@ def run_simulation(
     column: ColumnConfig,
     sim: SimulationConfig,
     forcing: pd.DataFrame,
-    output_dir: Path,
+    output_dir: Optional[Path] = None,
     vegetation: Optional[VegetationType] = None,
     porosity_df: Optional[pd.DataFrame] = None,
-) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run the soil column through a forcing series.
 
-    column_nodes, depth_m = build_column_geometry(column.nz, column.dz_m)
+    Returns ``(profiles, diagnostics)``.  With *output_dir* the same tables and
+    a heatmap are also written to disk.  Rates in the diagnostics are averages
+    over each forcing step, so rate times ``duration_hours`` gives the total.
+    """
+    nz, dz = column.nz, column.dz_m
+    _, depth_m = build_column_geometry(nz, dz)
 
-    # Build per-layer theta_s profile from X-ray porosity data (if provided)
-    theta_s_profile: Optional[np.ndarray] = None
     if porosity_df is not None:
-        theta_s_profile = build_porosity_profile(porosity_df, depth_m, soil)
+        theta_s = build_porosity_profile(porosity_df, depth_m, soil)
         print(
             f"X-ray porosity profile applied: theta_s range "
-            f"{theta_s_profile.min():.3f}–{theta_s_profile.max():.3f} "
-            f"(base soil theta_s = {soil.theta_s:.3f})."
+            f"{theta_s.min():.3f}–{theta_s.max():.3f} "
+            f"(base soil theta_s = {np.mean(soil.theta_s):.3f})."
         )
-
-    initial_head = np.full(column.nz, sim.initial_head_m, dtype=float)
-    initial_theta = theta_from_head(initial_head, soil, theta_s_profile=theta_s_profile)
-    state = SimulationState(head_m=initial_head, theta=initial_theta)
-
+        soil = replace(soil, theta_s=theta_s)
     if vegetation is not None:
         print(
             f"Vegetation: {vegetation.name} "
@@ -609,143 +425,102 @@ def run_simulation(
             f"PET scale {vegetation.pet_scale:.2f})"
         )
 
-    profiles: list[dict[str, float]] = []
-    diagnostics_rows: list[dict[str, float]] = []
+    lower_value = sim.boundary_value(nz * dz)
+    slope_factor = np.sin(np.deg2rad(sim.slope_angle_deg)) / max(sim.hillslope_flow_path_m, 1.0e-9)
+    roots = richards.root_fractions(nz, dz, vegetation.rooting_depth_m if vegetation else 0.0)
+    stress = vegetation.stress_heads_m if vegetation else VegetationType("", 0.0).stress_heads_m
+    theta_s_layers = np.broadcast_to(soil.theta_s, (nz,))
 
+    head = sim.initial_heads(depth_m)
+    storage = richards.storage_m(head, soil, dz, sim.specific_storage_per_m)
+    pond = 0.0
     elapsed_s = 0.0
-    cumulative_infiltration_m = 0.0
+    infiltrated_m = 0.0
+    profiles: list[pd.DataFrame] = []
+    diagnostics_rows: list[dict[str, float]] = []
+    to_mm_h = 1000.0 * 3600.0
 
     for i, row in forcing.iterrows():
         duration_s = float(row["dt_seconds"])
         rain = float(row["rainfall_mm_h"])
         pet = float(row["pet_mm_h"])
-
-        step_totals: Optional[dict[str, float]] = None
-        storage_before = float(np.sum(state.theta) * column.dz_m)
-        remaining_s = duration_s
-        n_iter = 0
-        while remaining_s > 0.0:
-            n_iter += 1
-            if n_iter > 200000:
-                raise RuntimeError(
-                    "Exceeded maximum adaptive sub-steps in one forcing interval. "
-                    "Try increasing min_substep_seconds or relaxing max_dtheta_per_substep."
-                )
-
-            candidate_max_dt = min(sim.max_substep_seconds, remaining_s)
-            stable_dt = estimate_stable_dt_seconds(
-                state,
-                soil,
-                sim,
-                cumulative_infiltration_m,
-                column.dz_m,
-                rain,
-                pet,
-                sim.min_theta_buffer,
-                sim.max_dtheta_per_substep,
-                candidate_max_dt,
-                sim.min_substep_seconds,
-                depth_m=depth_m,
-                vegetation=vegetation,
-                theta_s_profile=theta_s_profile,
-            )
-            dt_s = min(candidate_max_dt, stable_dt, remaining_s)
-
-            state, diag, cumulative_infiltration_m = one_substep(
-                state,
-                soil,
-                sim,
-                cumulative_infiltration_m,
-                column.dz_m,
-                dt_s,
-                rain,
-                pet,
-                sim.min_theta_buffer,
-                depth_m=depth_m,
-                vegetation=vegetation,
-                theta_s_profile=theta_s_profile,
-            )
-
-            if not (np.all(np.isfinite(state.theta)) and np.all(np.isfinite(state.head_m))):
-                raise FloatingPointError(
-                    "Non-finite state encountered during integration. "
-                    "Reduce max_substep_seconds or max_dtheta_per_substep."
-                )
-
-            if step_totals is None:
-                step_totals = dict.fromkeys(diag, 0.0)
-            for key, value in diag.items():
-                step_totals[key] += value * dt_s
-            elapsed_s += dt_s
-            remaining_s -= dt_s
-
-        if step_totals is None:
-            continue
-        # Averages over the forcing step, so rate × duration gives the true total
-        step_diag = {key: value / duration_s for key, value in step_totals.items()}
-        storage_change = float(np.sum(state.theta) * column.dz_m) - storage_before
-        balance_error = duration_s * (
-            step_diag["rain_flux_m_per_s"] - step_diag["aet_flux_m_per_s"]
-            - step_diag["runoff_flux_m_per_s"] - step_diag["bottom_downward_flux_m_per_s"]
-            - step_diag["lateral_throughflow_flux_m_per_s"]
-        ) - storage_change
-
-        conductivity = hydraulic_conductivity(state.head_m, soil)
-
         timestamp = row["timestamp"] if "timestamp" in forcing.columns else pd.NaT
 
-        for node in range(column.nz):
-            node_theta_s = float(theta_s_profile[node]) if theta_s_profile is not None else float(np.broadcast_to(soil.theta_s, (column.nz,))[node])
-            profiles.append(
-                {
-                    "step": i,
-                    "time_hours": elapsed_s / 3600.0,
-                    "timestamp": timestamp,
-                    "depth_m": depth_m[node],
-                    "theta": state.theta[node],
-                    "theta_s": node_theta_s,
-                    "head_m": state.head_m[node],
-                    "conductivity_m_per_s": conductivity[node],
-                }
-            )
+        # Standing water evaporates first; the rest of the demand acts on soil and plants
+        pet_rate = max(pet, 0.0) / to_mm_h
+        pond_evap = min(pond, pet_rate * duration_s)
+        pond_start, pond = pond, pond - pond_evap
+        left = pet_rate - pond_evap / duration_s
+        transpiration, soil_evaporation = vegetation.split_demand(left) if vegetation else (0.0, left)
 
-        diagnostics_rows.append(
-            {
-                "step": i,
-                "time_hours": elapsed_s / 3600.0,
-                "timestamp": timestamp,
-                "slope_angle_deg": sim.slope_angle_deg,
-                "rainfall_mm_h": rain,
-                "pet_mm_h": pet,
-                "aet_mm_h": step_diag["aet_flux_m_per_s"] * 1000.0 * 3600.0,
-                "infiltration_mm_h": step_diag["infiltration_flux_m_per_s"] * 1000.0 * 3600.0,
-                "runoff_mm_h": step_diag["runoff_flux_m_per_s"] * 1000.0 * 3600.0,
-                "cumulative_infiltration_mm": cumulative_infiltration_m * 1000.0,
-                "surface_net_downward_flux_mm_h": step_diag["surface_net_downward_flux_m_per_s"]
-                * 1000.0
-                * 3600.0,
-                "bottom_drainage_mm_h": step_diag["bottom_downward_flux_m_per_s"] * 1000.0 * 3600.0,
-                "lateral_throughflow_mm_h": step_diag["lateral_throughflow_flux_m_per_s"] * 1000.0 * 3600.0,
-                "duration_hours": duration_s / 3600.0,
-                "storage_change_mm": storage_change * 1000.0,
-                "balance_error_mm": balance_error * 1000.0,
-            }
+        step = richards.advance(
+            head, soil, dz, duration_s,
+            rain_m_per_s=rain / to_mm_h,
+            soil_evaporation_demand_m_per_s=soil_evaporation,
+            transpiration_demand_m_per_s=transpiration,
+            root_share=roots, stress_heads_m=stress,
+            ponded_m=pond, max_ponding_m=sim.max_ponding_m,
+            slope_factor_per_m=slope_factor,
+            lower_boundary=sim.lower_boundary, lower_value=lower_value,
+            max_substep_s=sim.max_substep_seconds, min_substep_s=sim.min_substep_seconds,
+            dtheta_target=sim.max_dtheta_per_substep,
+            specific_storage_per_m=sim.specific_storage_per_m,
+        )
+        head, pond = step.head_m, step.ponded_m
+        elapsed_s += duration_s
+        infiltrated_m += step.infiltration_m
+        new_storage = richards.storage_m(head, soil, dz, sim.specific_storage_per_m)
+        storage_change = new_storage - storage + pond - pond_start
+        storage = new_storage
+        aet = step.soil_evaporation_m + step.transpiration_m + pond_evap
+        balance_error = (
+            step.rain_m - aet - step.runoff_m - step.drainage_m - step.lateral_out_m - storage_change
         )
 
-    profile_df = pd.DataFrame(profiles)
+        profiles.append(pd.DataFrame({
+            "step": i, "time_hours": elapsed_s / 3600.0, "timestamp": timestamp,
+            "depth_m": depth_m, "theta": theta_from_head(head, soil), "theta_s": theta_s_layers,
+            "head_m": head, "conductivity_m_per_s": hydraulic_conductivity(head, soil),
+        }))
+        rate = to_mm_h / duration_s
+        diagnostics_rows.append({
+            "step": i,
+            "time_hours": elapsed_s / 3600.0,
+            "timestamp": timestamp,
+            "duration_hours": duration_s / 3600.0,
+            "slope_angle_deg": sim.slope_angle_deg,
+            "rainfall_mm_h": rain,
+            "pet_mm_h": pet,
+            "aet_mm_h": aet * rate,
+            "transpiration_mm_h": step.transpiration_m * rate,
+            "soil_evaporation_mm_h": (step.soil_evaporation_m + pond_evap) * rate,
+            "infiltration_mm_h": step.infiltration_m * rate,
+            "runoff_mm_h": step.runoff_m * rate,
+            "cumulative_infiltration_mm": infiltrated_m * 1000.0,
+            "surface_net_downward_flux_mm_h": (step.infiltration_m - step.soil_evaporation_m) * rate,
+            "bottom_drainage_mm_h": step.drainage_m * rate,
+            "lateral_throughflow_mm_h": step.lateral_out_m * rate,
+            "ponded_mm": pond * 1000.0,
+            "water_table_depth_m": richards.water_table_depth(head, dz),
+            "storage_change_mm": storage_change * 1000.0,
+            "balance_error_mm": balance_error * 1000.0,
+        })
+
+    profile_df = pd.concat(profiles, ignore_index=True)
     diagnostics_df = pd.DataFrame(diagnostics_rows)
 
-    profile_csv = output_dir / "soil_moisture_profiles.csv"
-    diagnostics_csv = output_dir / "water_balance_diagnostics.csv"
-
-    profile_df.to_csv(profile_csv, index=False)
-    diagnostics_df.to_csv(diagnostics_csv, index=False)
-
-    plot_moisture_heatmap(profile_df, diagnostics_df, output_dir / "moisture_heatmap.png")
-
-    print(f"Wrote profile output: {profile_csv}")
-    print(f"Wrote diagnostics output: {diagnostics_csv}")
-    print(f"Wrote visualization: {output_dir / 'moisture_heatmap.png'}")
+    if output_dir is not None:
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        profile_csv = output_dir / "soil_moisture_profiles.csv"
+        diagnostics_csv = output_dir / "water_balance_diagnostics.csv"
+        profile_df.to_csv(profile_csv, index=False)
+        diagnostics_df.to_csv(diagnostics_csv, index=False)
+        plot_moisture_heatmap(profile_df, diagnostics_df, output_dir / "moisture_heatmap.png")
+        print(f"Wrote profile output: {profile_csv}")
+        print(f"Wrote diagnostics output: {diagnostics_csv}")
+        print(f"Wrote visualization: {output_dir / 'moisture_heatmap.png'}")
+    return profile_df, diagnostics_df
 
 
 def plot_moisture_heatmap(
