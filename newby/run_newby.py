@@ -72,16 +72,19 @@ def main(argv=None) -> None:
     area_m2 = mask.sum() * args.cell_size**2
     index = pd.DatetimeIndex(forcing.timestamp.dt.tz_localize(None))
     keep = index >= index[0] + pd.Timedelta(days=args.warmup_days)
-    flows, scores = {}, {}
+    flows = pd.DataFrame(index=index)
     for name, series in res["discharge_m3_s"].items():
-        obs = observed[name].reindex(index)
-        sim = pd.Series(series, index=index)
-        flows[f"{name}_observed_m3_s"], flows[f"{name}_simulated_m3_s"] = obs, sim
+        flows[f"{name}_observed_m3_s"] = observed[name].reindex(index)
+        flows[f"{name}_simulated_m3_s"] = series
+    flows.to_csv(args.output_dir / "flows.csv")
+    scores = {}
+    for name in res["discharge_m3_s"]:
+        obs, sim = flows[f"{name}_observed_m3_s"], flows[f"{name}_simulated_m3_s"]
         if obs[keep].notna().sum() > 48:
             scores[name] = {k: round(v, 3) for k, v in evaluation.summary(obs[keep], sim[keep]).items()}
-            scores[name]["baseflow_index_observed"] = round(evaluation.baseflow_index(obs[keep]), 2)
-            scores[name]["baseflow_index_simulated"] = round(evaluation.baseflow_index(sim[keep]), 2)
-    pd.DataFrame(flows).to_csv(args.output_dir / "flows.csv")
+            if obs[keep].notna().all():   # the slow-flow filter needs an unbroken record
+                scores[name]["baseflow_index_observed"] = round(evaluation.baseflow_index(obs[keep]), 2)
+                scores[name]["baseflow_index_simulated"] = round(evaluation.baseflow_index(sim[keep]), 2)
     report = {
         "cells": int(mask.sum()), "hours": len(index), "wall_s": round(wall, 1), "scores": scores,
         "observed_flow_mm": round(float(observed["outlet"].reindex(index).sum() * 3600 / area_m2 * 1000), 1),

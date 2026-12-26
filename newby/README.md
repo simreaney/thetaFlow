@@ -68,6 +68,22 @@ These were not fitted, and they are not recommended settings. They show which pa
 matter: soil conductivity, base conductivity and the lateral multiplier. They also show
 that quite different settings give similar scores, so calibration needs uncertainty ranges.
 
+## The input data do not balance yet
+
+This check uses only the data, with no model (100 m grid area, October to September):
+
+| Year | Rain (Dacre) | Potential ET | Observed flow | Unexplained |
+|---|---|---|---|---|
+| 2011/12 | 1606 mm | 342 mm | 695 mm | 569 mm |
+| 2012/13 | 1322 mm | 376 mm | 708 mm | 239 mm |
+| 2013/14 | 1578 mm | 393 mm | 976 mm | 209 mm |
+
+Rain exceeds flow plus the most that could evaporate, every year. Possible reasons: Newby
+gets less rain than Dacre, the station's evapotranspiration is too low, the catchment area
+is too large, or water leaves underground. A closed-balance model must turn that extra rain
+into flow, so **settle this with local rainfall before calibrating**. Otherwise the
+soil parameters will be bent to hide it.
+
 ## Known limits
 
 - **Rainfall** 18 km away is the largest uncertainty. Storms often differ.
