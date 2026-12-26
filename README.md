@@ -228,6 +228,49 @@ There is no separate infiltration equation. Earlier versions used Green–Ampt.
 Water that does not enter the soil stands on the surface up to `max_ponding_m`, then
 runs off.
 
+### Leaves and sealed ground
+
+Before rain reaches the soil, each column is split into three fixed parts
+(`land_surface.py`).
+
+| Part | Share | What happens to rain |
+|---|---|---|
+| **Sealed** (roofs, roads) | `sealed_fraction` | fills a thin film (`sealed_storage_mm`), then runs off |
+| **Under leaves** | open ground × `canopy_cover` | wets the leaves, then drips through |
+| **Bare** | the rest | lands on the soil |
+
+**Wet leaves.** The leaves are a bucket of size $S$ = `interception_capacity_mm`. It fills
+at the rain rate $P$ and dries at the rate $E_w$. What does not fit drips to the ground.
+
+$$
+\frac{dC}{dt} = P - E_w - D, \qquad 0 \le C \le S, \qquad
+E_w = \max\left(PET \times \text{PET scale},\; E_{min}\right)
+$$
+
+- $C$ is the water on the leaves and $D$ is drip.
+- $E_{min}$ = `wet_canopy_evaporation_mm_h`. Trees are tall and rough, so they take heat
+  from the wind and dry even in winter, when PET is close to zero. It is 0.15 mm/h for
+  conifers, 0.07 mm/h for broadleaf woodland and 0 for everything else.
+- **Wet leaves do not transpire.** For short vegetation, interception therefore replaces
+  transpiration and adds almost nothing to total evaporation. For woodland it adds a lot.
+- The step is solved exactly, so results do not depend on how a storm is cut into steps.
+
+The tree values are **estimates**. They were chosen so that a wet Cumbrian record (1500 mm
+a year) loses 32 % of its rain on conifers and 21 % on broadleaves. Forest Research gives
+25–45 % and 10–25 % for the UK. Use local values if you have them. Leaf fall is not modelled.
+
+**Sealed ground.** Water enters and leaves the soil only through the open share, so the
+soil's infiltration limit is multiplied by $1 - $ `sealed_fraction`. In the 2-D model,
+runoff from sealed ground crosses the land surface and can soak in further downhill. A share
+of it, `storm_drain_share`, goes to storm drains instead (see
+[Storm drains](#storm-drains)).
+
+`urban` is 80 % sealed and `suburban` 50 %, in line with the CORINE limits: continuous urban
+fabric is over 80 % sealed, discontinuous is 30–80 %. The open part is grass.
+
+To switch these off, set `"interception": false` or `"sealed_surfaces": false` under
+`simulation` in the configuration file.
+
 ### Root water uptake
 
 Transpiration demand is shared over the rooting depth. Root density falls linearly to
@@ -474,19 +517,22 @@ python simulate_soil_column.py \
 
 Available vegetation types (see also `vegetation_types.json`):
 
-| Name                | Rooting depth (m) | PET scale | Description                                      |
-|---------------------|:-----------------:|:---------:|--------------------------------------------------|
-| `grass`             | 0.30              | 1.00      | Short managed or natural grass sward             |
-| `broadleaf_woodland`| 1.50              | 1.10      | Deciduous broadleaf trees                        |
-| `coniferous_woodland`| 1.20             | 1.05      | Evergreen coniferous plantation or native forest |
-| `moorland`          | 0.20              | 0.70      | Upland heath and blanket bog                     |
-| `wheat`             | 1.00              | 1.00      | Winter or spring wheat                           |
-| `maize`             | 1.20              | 1.15      | Silage or grain maize                            |
-| `oilseed_rape`      | 0.90              | 1.00      | Winter oilseed rape (canola)                     |
-| `sugar_beet`        | 1.00              | 1.00      | Sugar beet root crop                             |
-| `potato`            | 0.60              | 1.05      | Potato tuber crop                                |
-| `bare_soil`         | 0.00              | 0.30      | No vegetation; surface evaporation only          |
-| `urban`             | 0.10              | 0.20      | Urban mix with mostly impervious surfaces        |
+| Name | Rooting depth (m) | PET scale | Leaves hold (mm) | Sealed | Description |
+|---|:---:|:---:|:---:|:---:|---|
+| `grass` | 0.30 | 1.00 | 0.5 | 0 % | Short managed or natural grass sward |
+| `broadleaf_woodland` | 1.50 | 1.10 | 1 | 0 % | Deciduous broadleaf trees (oak, ash, beech, etc.) |
+| `coniferous_woodland` | 1.20 | 1.05 | 1.2 | 0 % | Evergreen coniferous plantation or native forest |
+| `moorland` | 0.20 | 0.70 | 0.8 | 0 % | Upland heath and blanket bog dominated by heather and sedge |
+| `wheat` | 1.00 | 1.00 | 0.6 | 0 % | Winter or spring wheat cereal crop |
+| `maize` | 1.20 | 1.15 | 0.6 | 0 % | Silage or grain maize |
+| `oilseed_rape` | 0.90 | 1.00 | 0.6 | 0 % | Winter oilseed rape (canola) |
+| `sugar_beet` | 1.00 | 1.00 | 0.6 | 0 % | Sugar beet root crop |
+| `potato` | 0.60 | 1.05 | 0.6 | 0 % | Potato tuber crop |
+| `bare_soil` | 0.00 | 0.30 | 0 | 0 % | No vegetation; evaporation from soil surface only |
+| `urban` | 0.30 | 1.00 | 0.5 | 80 % | Dense built-up area: mostly sealed, the rest is grass |
+| `suburban` | 0.30 | 1.00 | 0.5 | 50 % | Houses with gardens: about half sealed, the rest is grass |
+| `shrubland` | 0.80 | 0.90 | 0.8 | 0 % | Scrub, heath-scrub and transitional woodland-shrub |
+| `open_water` | 0.00 | 1.00 | 0 | 0 % | Lakes, rivers and sea (placeholder: the soil column is not a water body) |
 
 When `--vegetation` is not specified, the model falls back to the original
 surface-layer-only evaporation behaviour.
@@ -580,14 +626,16 @@ Generated in `outputs/`:
 Rates are **averages over each step**, so rate × `duration_hours` gives the total in mm.
 
 - `duration_hours`, `slope_angle_deg`, `rainfall_mm_h`, `pet_mm_h`
-- `aet_mm_h` (actual ET), split into `transpiration_mm_h` and `soil_evaporation_mm_h`
+- `aet_mm_h` (all evaporation), split into `transpiration_mm_h`, `soil_evaporation_mm_h`,
+  `interception_mm_h` (from wet leaves) and `sealed_evaporation_mm_h`
 - `infiltration_mm_h` (water entering the soil; negative when water seeps out)
-- `runoff_mm_h` (water leaving over the surface)
+- `runoff_mm_h` (water leaving over the surface), of which `sealed_runoff_mm_h` is from
+  sealed ground
 - `cumulative_infiltration_mm`
 - `surface_net_downward_flux_mm_h`
 - `bottom_drainage_mm_h`
 - `lateral_throughflow_mm_h`
-- `ponded_mm`, `water_table_depth_m` (empty when the base is unsaturated)
+- `ponded_mm`, `leaf_water_mm`, `water_table_depth_m` (empty when the base is unsaturated)
 - `storage_change_mm`, `balance_error_mm` (should be close to zero)
 
 ## Visualization
@@ -614,7 +662,9 @@ updates, and reported outputs.
 
 ```mermaid
 flowchart LR
-	A["Rainfall and PET"] --> B["Surface boundary<br/>rain, ponding, evaporation"]
+	A["Rainfall and PET"] --> LS["Leaves and sealed ground"]
+	LS --> O
+	LS --> B["Surface boundary<br/>rain, ponding, evaporation"]
 	C["Soil properties<br/>theta_r, theta_s, alpha, n, l, K_s"] --> D["theta(h) and K(h)"]
 	V["Vegetation<br/>roots, stress heads"] --> E
 	B --> E["Richards equation<br/>one soil column"]
@@ -638,7 +688,8 @@ flowchart LR
 - Soil properties can vary with depth (X-ray porosity, horizon rasters, regressions), but
   layers all have the same thickness
 - Root uptake lost in a stressed layer is not made up elsewhere
-- No rainfall interception by leaves, and urban cells are not sealed
+- Leaves have the same capacity all year, and stemflow is not separated from drip
+- Storm drains have no size limit and carry water to the stream within the same step
 - Vegetation stress heads for woodland and moorland are generic estimates
 - Lateral flow needs a water table standing on the column base; a water table perched
   higher up drains vertically only
@@ -658,6 +709,7 @@ multiple-flow-direction routing and Darcy–Weisbach overland-flow velocity.
 | `simulate_spatial.py` | Main 2-D simulation driver (CLI entry point) |
 | `richards.py` | The soil engine, shared with the 1-D column |
 | `catchment.py` | Overland flow, lateral flow, groundwater and stream channel |
+| `land_surface.py` | Leaf interception and sealed ground, shared with the 1-D column |
 | `terrain.py` | Drainage network, upslope area, catchment outline |
 | `pet.py`, `evaluation.py` | Evapotranspiration formulas; scores against observed flow |
 | `newby/` | Newby Beck: data preparation and a scored run |
@@ -766,18 +818,25 @@ With `channel.enabled` (or `--outlet`), cells with an upslope area above
 Discharge (m³/s) is recorded at the outlet and at any gauge. With an outlet set, no water
 crosses the other edges of the catchment.
 
+#### Storm drains
+
+`simulation.storm_drain_share` is the share of sealed runoff that enters storm drains
+(0 to 1, default 0). Drains lead to the first stream cell downhill. If the stream is off, the
+water leaves the model as `storm_drain_outflow_mm`.
+
 #### Surface–subsurface coupling
 
-Standing water (run-on and depression storage) evaporates first, at the PET rate. Only
-the PET left over drives soil evaporation and transpiration. The column is then offered
+Wet leaves and sealed ground use their share of PET first. Standing water (run-on and
+depression storage) evaporates next. Only the PET left over drives soil evaporation and transpiration. The column is then offered
 rain plus the remaining standing water, so routed water can infiltrate downslope.
 
 ### Water balance
 
 `spatial_diagnostics.csv` holds the domain-mean balance of every step, in mm:
 
-`rainfall = soil_et + pond_evaporation + surface_outflow + channel_outflow
-+ groundwater_outflow + changes in soil, surface, groundwater and channel storage`
+`rainfall = soil_et + pond_evaporation + interception + sealed_evaporation
++ surface_outflow + channel_outflow + groundwater_outflow + storm_drain_outflow
++ changes in soil, surface, groundwater, channel, leaf and sealed storage`
 
 Without the groundwater store, `drainage` is a loss too. `balance_error_mm` is what is
 left over, and should be close to zero.
@@ -830,6 +889,12 @@ python simulate_spatial.py --dem dem.tif --forcing forcing.csv \
 `--workers` sets the number of threads. The former `--gpu` option was removed: it gave
 different answers from the CPU.
 
+#### Sealed ground map (`--sealed`)
+
+A GeoTIFF of the sealed share of each cell (0 to 1). It replaces the vegetation-type values,
+and gaps keep them. Add `--sealed-percent` for maps in percent, such as Copernicus
+Imperviousness.
+
 #### Land-cover code map (`--lc-map`)
 
 A JSON file mapping integer raster codes to vegetation names:
@@ -879,6 +944,8 @@ Key settings:
 | `cell_size_m` | 50 | Grid cell size in metres |
 | `simulation.lower_boundary` | `limited_drainage` | See [Lower boundary](#lower-boundary) |
 | `simulation.base_conductivity_m_per_s` | 1e-8 | Fastest drainage through the column base (m/s) |
+| `simulation.interception`, `.sealed_surfaces` | on, on | See [Leaves and sealed ground](#leaves-and-sealed-ground) |
+| `simulation.sealed_storage_mm`, `.storm_drain_share` | 0.5, 0 | Film on sealed ground; share of its runoff that enters drains |
 | `lateral_ks_multiplier` | 1.0 | Lateral over vertical saturated conductivity |
 | `lateral_step_seconds` | 900 | Longest time between lateral exchanges |
 | `groundwater.enabled`, `.residence_days`, `.initial_storage_mm` | off, 60, 0 | Groundwater store |
@@ -899,6 +966,8 @@ a DEM from inside QGIS. It adds these options to the command-line workflow:
 - soil properties that vary with depth, from horizon rasters (`ks_0-5cm`,
   `theta_s_15-30cm`, …) or from regression equations (exponential, linear,
   power or a free-form expression, with constant or raster coefficients);
+- a catchment outlet and flow gauges picked on the map, with a stream, groundwater store,
+  leaf interception, sealed ground and storm drains;
 - land-cover presets for UKCEH LCM, ESA WorldCover and CORINE, with vegetation
   parameters editable in the dialog;
 - weather from a CSV file, a QGIS table, a series typed into the dialog, or

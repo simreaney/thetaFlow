@@ -119,3 +119,27 @@ def test_catchment_cli_with_outlet_and_gauge(tmp_path):
     d = pd.read_csv(out / "spatial_diagnostics.csv")
     assert d["discharge_outlet_m3_s"].max() > d["discharge_up_m3_s"].max() > 0.0
     np.testing.assert_allclose(d["balance_error_mm"], 0.0, atol=1e-4)
+
+
+def test_cli_reads_a_sealed_ground_map_in_percent(tmp_path):
+    """A finer percent map with a gap is averaged onto the model grid."""
+    def write(name, data, size, nodata=None):
+        with rasterio.open(tmp_path / name, "w", driver="GTiff", height=data.shape[0], width=data.shape[1],
+                           count=1, dtype="float32", crs="EPSG:27700", nodata=nodata,
+                           transform=from_origin(350000, 520000, size, size)) as dst:
+            dst.write(data.astype("float32"), 1)
+        return str(tmp_path / name)
+
+    fine = np.tile([[100.0, 0.0], [100.0, 0.0]], (4, 4))      # half sealed at 50 m
+    fine[:2, :2] = 255.0                                      # no data: use the vegetation type
+    write("dem.tif", 100.0 - np.arange(16).reshape(4, 4), 50)
+    (tmp_path / "f.csv").write_text("rainfall_mm_h,pet_mm_h\n10.5,0\n")
+    (tmp_path / "c.json").write_text('{"cell_size_m": 50, "column": {"nz": 10, "dz_m": 0.1}, '
+                                     '"output": {"save_npy_arrays": false}}')
+    simulate_spatial.main([
+        "--dem", str(tmp_path / "dem.tif"), "--forcing", str(tmp_path / "f.csv"),
+        "--config", str(tmp_path / "c.json"), "--output-dir", str(tmp_path / "out"), "--workers", "1",
+        "--sealed", write("sealed.tif", fine, 25, nodata=255.0), "--sealed-percent"])
+    d = pd.read_csv(tmp_path / "out" / "spatial_diagnostics.csv")
+    # 15 of 16 cells are half sealed; each sheds 10.5 mm less a 0.5 mm film
+    assert d["sealed_runoff_mm"].iloc[0] == pytest.approx(15 / 16 * 0.5 * 10.0, rel=1e-6)

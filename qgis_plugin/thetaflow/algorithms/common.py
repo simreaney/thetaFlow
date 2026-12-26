@@ -22,10 +22,13 @@ from qgis.core import (
     QgsProcessingParameterBoolean,
     QgsProcessingParameterDefinition,
     QgsProcessingParameterEnum,
+    QgsProcessingParameterFeatureSource,
+    QgsProcessingParameterField,
     QgsProcessingParameterFile,
     QgsProcessingParameterMatrix,
     QgsProcessingParameterMultipleLayers,
     QgsProcessingParameterNumber,
+    QgsProcessingParameterPoint,
     QgsProcessingParameterRasterLayer,
     QgsProcessingParameterString,
     QgsProcessing,
@@ -38,7 +41,8 @@ from qgis.PyQt.QtGui import QColor
 from .. import CORE_DIR
 from ..qgis_io import GridSpec, is_metric_projected, read_dem, warp_to_grid
 
-import soil_depth as sd  # noqa: E402  (core module on sys.path, see __init__)
+import catchment  # noqa: E402  (core modules on sys.path, see __init__)
+import soil_depth as sd  # noqa: E402
 from simulate_soil_column import ColumnConfig, SoilProperties, build_column_geometry  # noqa: E402
 from simulate_spatial import SpatialConfig, load_spatial_config  # noqa: E402
 from spatial_utils import (  # noqa: E402
@@ -66,12 +70,22 @@ SOIL_MODES = [
 SOIL_UNIFORM, SOIL_HORIZONS, SOIL_REGRESSION = range(3)
 
 LC_PRESETS = [
-    ("Built-in order (codes 1–11)", "builtin_order.json"),
+    ("Built-in order (codes 1–12)", "builtin_order.json"),
     ("UKCEH Land Cover Map (21 classes)", "ukceh_lcm.json"),
     ("ESA WorldCover", "esa_worldcover.json"),
     ("CORINE Land Cover (codes or GRID_CODE)", "corine.json"),
     ("Custom (code map file and/or table)", None),
 ]
+
+LOWER_BOUNDARIES = [
+    ("Slowly permeable base (limited drainage)", "limited_drainage"),
+    ("Free drainage", "free_drainage"),
+    ("Sealed base (no flow)", "no_flow"),
+    ("Fixed water table", "water_table"),
+]
+SEALED_UNITS = ["Percent (0–100)", "Fraction (0–1)"]
+VEG_TABLE_FIELDS = ["rooting_depth_m", "pet_scale", "darcy_weisbach_f",
+                    "interception_capacity_mm", "wet_canopy_evaporation_mm_h", "sealed_fraction"]
 
 KS_UNITS = list(sd.KS_UNIT_FACTORS)
 LARGE_GRID_CELLS = 5_000
@@ -88,6 +102,7 @@ VEG_COLOURS = {
     "potato": (180, 130, 80),
     "bare_soil": (170, 140, 110),
     "urban": (120, 120, 120),
+    "suburban": (180, 160, 160),
     "shrubland": (110, 150, 70),
     "open_water": (60, 120, 220),
 }
@@ -110,6 +125,9 @@ class ModelInputs:
     default_veg: str
     centroid_lonlat: tuple
     depression_storage_m: Optional[np.ndarray] = None   # user raster (m), NaN = use vegetation
+    sealed_fraction: Optional[np.ndarray] = None        # user raster (0-1), NaN = use vegetation
+    outlet: Optional[tuple] = None                      # (row, column)
+    gauges: Optional[dict] = None                       # {name: (row, column)}
 
 
 class FeedbackStream(io.TextIOBase):
@@ -160,6 +178,13 @@ def to_wgs84(spec_crs_wkt: str, xs, ys, context) -> tuple[np.ndarray, np.ndarray
     tr = QgsCoordinateTransform(src, dst, context.transformContext())
     pts = [tr.transform(QgsPointXY(float(x), float(y))) for x, y in zip(np.ravel(xs), np.ravel(ys))]
     return np.array([p.x() for p in pts]), np.array([p.y() for p in pts])
+
+
+def _number(name, label, default, lo=None, hi=None, advanced=True, optional=False):
+    limits = {k: v for k, v in (("minValue", lo), ("maxValue", hi)) if v is not None}
+    param = QgsProcessingParameterNumber(
+        name, label, QgsProcessingParameterNumber.Double, defaultValue=default, optional=optional, **limits)
+    return _advanced(param) if advanced else param
 
 
 def _advanced(param):
@@ -255,7 +280,7 @@ class ThetaFlowInputsMixin:
             "Horizon rasters, named <property>_<top>-<bottom>cm, e.g. ks_0-5cm, theta_s_15-30cm",
             layerType=QgsProcessing.TypeRaster, optional=True))
         self.addParameter(QgsProcessingParameterFile(
-            "HORIZON_TABLE", "Horizon table CSV (top_m, bottom_m, property, raster_path) [optional]",
+            "HORIZON_TABLE", "Horizon table CSV (top_m, bottom_m, property, raster_path)",
             extension="csv", optional=True))
         self.addParameter(QgsProcessingParameterEnum(
             "KS_UNIT", "Units of Ks horizon rasters", options=KS_UNITS, defaultValue=0))
@@ -290,16 +315,28 @@ class ThetaFlowInputsMixin:
             extension="json", optional=True))
         self.addParameter(QgsProcessingParameterMatrix(
             "VEG_TABLE", "Vegetation type edits (blank cells keep existing values)",
-            headers=["name", "rooting_depth_m", "pet_scale", "darcy_weisbach_f"],
+            headers=["name", *VEG_TABLE_FIELDS],
             hasFixedNumberRows=False, numberRows=1, optional=True))
         self.addParameter(QgsProcessingParameterString(
             "DEFAULT_VEG", "Default vegetation (no land cover, unmapped codes, NoData)",
             defaultValue="grass"))
 
+        # Leaves and sealed ground -------------------------------------------
+        self.addParameter(QgsProcessingParameterBoolean(
+            "INTERCEPTION", "Leaves catch rain (interception)", defaultValue=True))
+        self.addParameter(QgsProcessingParameterRasterLayer(
+            "SEALED", "Sealed ground raster: roofs, roads, paving (replaces the vegetation-type values)",
+            optional=True))
+        self.addParameter(QgsProcessingParameterEnum(
+            "SEALED_UNIT", "Units of the sealed ground raster", options=SEALED_UNITS, defaultValue=0))
+        self.addParameter(_number(
+            "STORM_DRAINS", "Sealed runoff that enters storm drains (%)", 0.0, 0.0, 100.0, advanced=False))
+        self.addParameter(_number("SEALED_STORAGE", "Water held on sealed ground (mm)", 0.5, 0.0))
+
         # Microtopography ----------------------------------------------------
         self.addParameter(QgsProcessingParameterRasterLayer(
             "DEPRESSION_STORAGE",
-            "Microtopography depression storage raster (mm) [optional; default from vegetation types]",
+            "Microtopography depression storage raster (mm; replaces the vegetation-type values)",
             optional=True))
 
         # Column / numerics --------------------------------------------------
@@ -312,14 +349,51 @@ class ThetaFlowInputsMixin:
         self.addParameter(QgsProcessingParameterNumber(
             "INITIAL_HEAD", "Initial pressure head (m)", QgsProcessingParameterNumber.Double,
             defaultValue=-1.0))
-        self.addParameter(_advanced(QgsProcessingParameterNumber(
-            "MAX_SUBSTEP", "Maximum sub-step (s)", QgsProcessingParameterNumber.Double,
-            defaultValue=60.0, minValue=1.0)))
+        self.addParameter(_number(
+            "INITIAL_WATER_TABLE", "Initial water table depth (m; replaces the initial head)",
+            None, 0.0, advanced=False, optional=True))
+        self.addParameter(QgsProcessingParameterEnum(
+            "LOWER_BOUNDARY", "Base of the soil column",
+            options=[label for label, _ in LOWER_BOUNDARIES], defaultValue=0))
+        # QGIS number boxes keep 6 decimals, so this must not be in m/s
+        self.addParameter(_number(
+            "BASE_DRAINAGE", "Fastest drainage through a slowly permeable base (mm/day)",
+            0.864, 0.0, advanced=False))
+        self.addParameter(_number(
+            "WATER_TABLE_DEPTH", "Water table depth (m), for a fixed water table", 1.0, 0.0,
+            advanced=False))
+        self.addParameter(_number(
+            "LATERAL_MULTIPLIER", "Lateral conductivity ÷ vertical conductivity", 1.0, 0.0, advanced=False))
+        self.addParameter(_number(
+            "LATERAL_STEP", "Longest time between lateral exchanges (s)", 900.0, 1.0))
+
+        # Groundwater and stream ---------------------------------------------
+        self.addParameter(QgsProcessingParameterBoolean(
+            "GROUNDWATER", "Groundwater store below the soil", defaultValue=False))
+        self.addParameter(_number(
+            "GW_RESIDENCE", "Groundwater residence time (days)", 60.0, 0.01, advanced=False))
+        self.addParameter(_number("GW_INITIAL", "Initial groundwater storage (mm)", 0.0, 0.0))
+        self.addParameter(QgsProcessingParameterBoolean(
+            "STREAM", "Stream channel (switched on by an outlet)", defaultValue=False))
+        self.addParameter(QgsProcessingParameterPoint(
+            "OUTLET", "Catchment outlet: simulate only the area draining to this point", optional=True))
+        self.addParameter(QgsProcessingParameterFeatureSource(
+            "GAUGES", "Flow gauges: points on the stream above the outlet",
+            [QgsProcessing.TypeVectorPoint], optional=True))
+        self.addParameter(QgsProcessingParameterField(
+            "GAUGE_NAME", "Gauge name field", parentLayerParameterName="GAUGES", optional=True))
+        self.addParameter(_number(
+            "STREAM_THRESHOLD", "Smallest upslope area with a stream (km²)", 0.25, 1.0e-6, advanced=False))
+        self.addParameter(_number("STREAM_MANNING", "Stream roughness (Manning n)", 0.05, 0.001))
+        self.addParameter(_number("STREAM_WIDTH", "Stream width at 1 km² (m)", 1.5, 0.01))
+        self.addParameter(_number("STREAM_BED", "Stream bed depth below the cell surface (m)", 1.0, 0.0))
+
+        self.addParameter(_number("MAX_SUBSTEP", "Maximum sub-step (s)", 900.0, 1.0))
         self.addParameter(_advanced(QgsProcessingParameterNumber(
             "FD8_EXPONENT", "FD8 exponent", QgsProcessingParameterNumber.Double,
             defaultValue=1.1, minValue=0.1)))
         self.addParameter(_advanced(QgsProcessingParameterFile(
-            "CONFIG", "Spatial config JSON (overrides the column and numerics settings above)",
+            "CONFIG", "Spatial config JSON (replaces the column, base, groundwater, stream and numerics settings above)",
             extension="json", optional=True)))
 
     # ------------------------------------------------------------------
@@ -335,17 +409,18 @@ class ThetaFlowInputsMixin:
         if not valid.any():
             raise QgsProcessingException("The DEM has no valid cells.")
         dem_filled = fill_nodata_nearest(dem, valid) if not valid.all() else dem
-        ncells = spec.nrows * spec.ncols
+        cfg = self._build_config(parameters, context, spec)
+        outlet, gauges, valid = self._outlet_and_gauges(parameters, context, feedback, spec, dem, valid)
+        if outlet is not None:
+            cfg.channel.enabled = True
         n_active = int(valid.sum())
         feedback.pushInfo(
             f"DEM grid {spec.nrows} × {spec.ncols}, cell size {spec.cell_size:g} m, "
             f"{n_active} active cells.")
         if n_active > LARGE_GRID_CELLS:
             feedback.pushWarning(
-                f"{n_active} active cells: every cell is a Richards-equation column, so this "
+                f"{n_active} active cells: every cell is a full soil column, so this "
                 "run may be slow. Consider resampling the DEM to a coarser cell size.")
-
-        cfg = self._build_config(parameters, context, spec)
         _, depth_m = build_column_geometry(cfg.column.nz, cfg.column.dz_m)
         feedback.pushInfo(
             f"Soil column: {cfg.column.nz} layers × {cfg.column.dz_m:g} m = "
@@ -423,6 +498,8 @@ class ThetaFlowInputsMixin:
                 feedback.pushWarning(
                     f"{missing} cells have no depression storage value; using the vegetation default.")
 
+        sealed = self._sealed_fraction(parameters, context, feedback, spec, valid)
+
         xs, ys = spec.cell_centres()
         lon, lat = to_wgs84(spec.crs_wkt, [xs.mean()], [ys.mean()], context)
         cfg.simulation.latitude, cfg.simulation.longitude = float(lat[0]), float(lon[0])
@@ -433,6 +510,7 @@ class ThetaFlowInputsMixin:
             code_map=code_map, veg_types=veg_types, default_veg=default_veg,
             centroid_lonlat=(float(lon[0]), float(lat[0])),
             depression_storage_m=depression_storage,
+            sealed_fraction=sealed, outlet=outlet, gauges=gauges,
         )
 
     # ------------------------------------------------------------------
@@ -447,10 +525,86 @@ class ThetaFlowInputsMixin:
                 dz_m=self.parameterAsDouble(parameters, "DZ", context),
             )
             cfg.simulation.initial_head_m = self.parameterAsDouble(parameters, "INITIAL_HEAD", context)
+            sim = cfg.simulation
+            if parameters.get("INITIAL_WATER_TABLE") is not None:
+                sim.initial_water_table_depth_m = self.parameterAsDouble(
+                    parameters, "INITIAL_WATER_TABLE", context)
+            sim.lower_boundary = LOWER_BOUNDARIES[self.parameterAsEnum(parameters, "LOWER_BOUNDARY", context)][1]
+            sim.base_conductivity_m_per_s = (
+                self.parameterAsDouble(parameters, "BASE_DRAINAGE", context) / 1000.0 / 86400.0)
+            sim.water_table_depth_m = self.parameterAsDouble(parameters, "WATER_TABLE_DEPTH", context)
+            sim.interception = self.parameterAsBool(parameters, "INTERCEPTION", context)
+            sim.sealed_storage_mm = self.parameterAsDouble(parameters, "SEALED_STORAGE", context)
+            sim.storm_drain_share = self.parameterAsDouble(parameters, "STORM_DRAINS", context) / 100.0
+            cfg.lateral_ks_multiplier = self.parameterAsDouble(parameters, "LATERAL_MULTIPLIER", context)
+            cfg.lateral_step_seconds = self.parameterAsDouble(parameters, "LATERAL_STEP", context)
+            cfg.groundwater.enabled = self.parameterAsBool(parameters, "GROUNDWATER", context)
+            cfg.groundwater.residence_days = self.parameterAsDouble(parameters, "GW_RESIDENCE", context)
+            cfg.groundwater.initial_storage_mm = self.parameterAsDouble(parameters, "GW_INITIAL", context)
+            cfg.channel.enabled = self.parameterAsBool(parameters, "STREAM", context)
+            cfg.channel.threshold_km2 = self.parameterAsDouble(parameters, "STREAM_THRESHOLD", context)
+            cfg.channel.manning_n = self.parameterAsDouble(parameters, "STREAM_MANNING", context)
+            cfg.channel.width_coefficient_m = self.parameterAsDouble(parameters, "STREAM_WIDTH", context)
+            cfg.channel.bed_depth_m = self.parameterAsDouble(parameters, "STREAM_BED", context)
             cfg.simulation.max_substep_seconds = self.parameterAsDouble(parameters, "MAX_SUBSTEP", context)
             cfg.fd8_exponent = self.parameterAsDouble(parameters, "FD8_EXPONENT", context)
         cfg.cell_size_m = spec.cell_size
         return cfg
+
+    def _outlet_and_gauges(self, parameters, context, feedback, spec: GridSpec, dem, valid):
+        """Return (outlet cell, {gauge: cell}, active mask)."""
+        source = self.parameterAsSource(parameters, "GAUGES", context)
+        if parameters.get("OUTLET") in (None, ""):
+            if source is not None:
+                raise QgsProcessingException("Flow gauges need a catchment outlet.")
+            return None, None, valid
+        crs = QgsCoordinateReferenceSystem.fromWkt(spec.crs_wkt)
+        gt = spec.geotransform
+
+        def cell(point):
+            return int(np.floor((point.y() - gt[3]) / gt[5])), int(np.floor((point.x() - gt[0]) / gt[1]))
+
+        gauges = {}
+        if source is not None:
+            field = self.parameterAsString(parameters, "GAUGE_NAME", context)
+            transform = QgsCoordinateTransform(source.sourceCrs(), crs, context.transformContext())
+            for feature in source.getFeatures():
+                if feature.geometry().isEmpty():
+                    continue
+                name = _cell_text(feature[field]) if field else ""
+                name = safe_variable_name(name) if name else f"gauge_{feature.id()}"
+                if name in gauges or name == "outlet":
+                    raise QgsProcessingException(f"Gauge names must be different, and not 'outlet': {name}.")
+                for point in feature.geometry().vertices():
+                    gauges[name] = cell(transform.transform(QgsPointXY(point)))
+                    break
+        try:
+            outlet, gauges, mask = catchment.above_outlet(
+                np.where(valid, dem, np.nan), cell(self.parameterAsPoint(parameters, "OUTLET", context, crs)),
+                gauges)
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
+        feedback.pushInfo(
+            f"Catchment above the outlet: {mask.sum() * spec.cell_size**2 / 1e6:.3g} km². "
+            "Check that this is the area you expect.")
+        return outlet, gauges, mask
+
+    def _sealed_fraction(self, parameters, context, feedback, spec, valid):
+        layer = self.parameterAsRasterLayer(parameters, "SEALED", context)
+        if layer is None:
+            return None
+        sealed = warp_to_grid(layer.source(), spec)
+        if self.parameterAsEnum(parameters, "SEALED_UNIT", context) == 0:
+            sealed = sealed / 100.0
+        found = sealed[valid & np.isfinite(sealed)]
+        if found.size and (found.min() < 0.0 or found.max() > 1.0 + 1e-9):
+            raise QgsProcessingException(
+                f"The sealed ground raster gives fractions from {found.min():g} to {found.max():g}; "
+                "they must be between 0 and 1. Check its units and NoData value.")
+        missing = int(valid.sum()) - found.size
+        if missing:
+            feedback.pushWarning(f"{missing} cells have no sealed ground value; using the vegetation default.")
+        return np.clip(sealed, 0.0, 1.0)
 
     def _base_soil_list(self, parameters, context, feedback, spec, valid) -> list:
         ncells = spec.nrows * spec.ncols
@@ -562,14 +716,13 @@ class ThetaFlowInputsMixin:
             with open(user, "r", encoding="utf-8") as f:
                 for e in json.load(f)["vegetation_types"]:
                     entries.setdefault(e["name"], {"name": e["name"]}).update(e)
-        fields = ["rooting_depth_m", "pet_scale", "darcy_weisbach_f"]
-        for row in matrix_rows(self.parameterAsMatrix(parameters, "VEG_TABLE", context), 4):
+        for row in matrix_rows(self.parameterAsMatrix(parameters, "VEG_TABLE", context), 1 + len(VEG_TABLE_FIELDS)):
             name = row[0]
             if not name:
                 continue
             entry = entries.setdefault(name, {"name": name, "rooting_depth_m": 0.0,
                                               "pet_scale": 1.0, "darcy_weisbach_f": 0.5})
-            for key, value in zip(fields, row[1:]):
+            for key, value in zip(VEG_TABLE_FIELDS, row[1:]):
                 if value != "":
                     try:
                         entry[key] = float(value)
@@ -609,7 +762,8 @@ def worker_count(requested: int, feedback) -> int:
 def add_worker_parameters(alg):
     alg.addParameter(_advanced(QgsProcessingParameterNumber(
         "WORKERS", "Threads for the soil columns (needs Numba)",
-        QgsProcessingParameterNumber.Integer, defaultValue=1, minValue=1, maxValue=256)))
+        QgsProcessingParameterNumber.Integer, defaultValue=max(1, (os.cpu_count() or 2) - 1),
+        minValue=1, maxValue=256)))
     alg.addParameter(_advanced(QgsProcessingParameterBoolean(
         "ANIMATIONS", "Also save per-step arrays and render MP4 animations (needs ffmpeg)",
         defaultValue=False)))

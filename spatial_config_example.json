@@ -13,7 +13,11 @@
     "latitude": 51.5,
     "longitude": -0.1,
     "lower_boundary": "limited_drainage",
-    "base_conductivity_m_per_s": 1e-08
+    "base_conductivity_m_per_s": 1e-08,
+    "interception": true,
+    "sealed_surfaces": true,
+    "sealed_storage_mm": 0.5,
+    "storm_drain_share": 0.0
   },
   "lateral_ks_multiplier": 1.0,
   "groundwater": {

@@ -131,9 +131,11 @@ def test_ponded_water_evaporates(tmp_path):
         render_animations=False, depression_storage_grid=np.full((6, 8), 0.05),
     )
     evap = res["cumulative_pond_evaporation_mm"]
-    # Ponded cells evaporate at PET (3 h × 0.5 mm/h), never more
-    assert evap.max() == pytest.approx(1.5)
-    assert np.all(evap <= 1.5 + 1e-9)
+    # Wet leaves and ponds share PET (3 h × 0.5 mm/h), never more
+    leaves = res["cumulative_interception_mm"]
+    np.testing.assert_allclose(leaves, 0.5)
+    assert (evap + leaves).max() == pytest.approx(1.5)
+    assert np.all(evap + leaves <= 1.5 + 1e-9)
     assert res["diagnostics"]["pond_evaporation_mm"].iloc[0] == 0.0
     d = res["diagnostics"]
     balance = (res["cumulative_runoff_mm"].mean() - res["cumulative_runon_infiltration_mm"].mean()

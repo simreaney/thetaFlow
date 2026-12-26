@@ -3,7 +3,8 @@
 A QGIS Processing provider that runs the thetaFlow 2-D model
 (`simulate_spatial.py`) on a DEM. Each DEM cell is a 1-D Richards-equation soil
 column. Cells exchange water by Darcy–Weisbach overland flow (FD8 directions) and by
-lateral flow along the water table.
+lateral flow along the water table. Leaves catch rain, sealed ground sheds it, and a
+groundwater store and stream channel carry water to an outlet.
 
 After installation the **ThetaFlow** group in the Processing Toolbox contains
 three algorithms:
@@ -53,12 +54,12 @@ rasters) use bilinear resampling.
 
 - The DEM must be in a **projected CRS in metres** with square cells.
 - NoData cells are not simulated. Water that flows onto them leaves the domain.
-- Every active cell is a full soil column, and runs take about 10 ms per cell per
+- Every active cell is a full soil column. With Numba, allow about 1 ms per cell per
   hourly step on one core. Keep grids to a few thousand cells, resampling the
   DEM if needed.
 - The log reports the expected time remaining as the run proceeds.
-- On Linux the *Worker processes* setting (advanced) spreads cells over
-  several cores.
+- The *Threads* setting (advanced) spreads cells over several cores. It needs Numba.
+- Run one simulation at a time in each QGIS window.
 
 ### Soil properties and how they change with depth
 
@@ -130,20 +131,22 @@ Values outside the physical ranges are clipped, and the log reports how many:
 
 ### Land cover and vegetation
 
-Land cover sets four things for each cell:
+Land cover sets six things for each cell:
 
 - the **rooting depth**, which controls root water uptake over the soil layers;
 - the **PET scale**, which converts PET to plant water demand;
 - the **Darcy–Weisbach friction factor** for overland flow;
 - the **depression storage** (microtopography): the depth of surface water a
-  cell holds in micro-depressions before any runoff can leave it.
+  cell holds in micro-depressions before any runoff can leave it;
+- the **interception capacity**: the rain its leaves can hold;
+- the **sealed fraction**: the share under roofs, roads and paving.
 
 These come from `vegetation_types.json`.
 
 - **Land cover raster**: an integer-coded raster, resampled with nearest neighbour.
 - **Code mapping**: a preset, or *Custom*. The presets are in `landcover_maps/`
   and the CLI's `--lc-map` accepts the same files:
-  - *Built-in order (1–11)*: the CLI default.
+  - *Built-in order (1–12)*: the CLI default.
   - *UKCEH Land Cover Map*: the 21 target classes.
   - *ESA WorldCover*.
   - *CORINE*: accepts both level-3 codes (111–523) and the Copernicus raster
@@ -153,8 +156,8 @@ These come from `vegetation_types.json`.
   or both.
 - **Vegetation types**: the bundled types, plus an optional JSON file of your own
   (entries are added, or replace types by name). The *Vegetation type edits*
-  table changes single values. For example, `broadleaf_woodland | 2.0 | |`
-  makes woodland roots 2 m deep and leaves the other values unchanged.
+  table changes single values. For example, `broadleaf_woodland | 2.0`, with the other
+  cells left blank, makes woodland roots 2 m deep.
 - **Default vegetation**: used for NoData, for codes without a mapping, and for
   every cell when there is no land cover raster. The log lists how many cells
   used it.
@@ -167,8 +170,49 @@ These come from `vegetation_types.json`.
 
 Run *Prepare / preview model inputs* to check the mapping. It writes
 `vegetation_class.tif` with a labelled palette, plus `rooting_depth_m.tif`,
-`pet_scale.tif`, `friction_factor.tif`, `depression_storage_mm.tif` and one `soil_<property>.tif` per
+`pet_scale.tif`, `friction_factor.tif`, `depression_storage_mm.tif`,
+`interception_capacity_mm.tif`, `sealed_fraction.tif` and one `soil_<property>.tif` per
 property, with one band per layer.
+
+### Leaves and sealed ground
+
+- **Leaves catch rain**: on by default. Wet leaves evaporate before the plant transpires.
+- **Sealed ground raster** (optional): the share of each cell under roofs, roads and paving,
+  in percent or as a fraction. It replaces the vegetation-type values, and NoData cells keep
+  them. Copernicus Imperviousness is one source. Its NoData code must be set, or the plugin
+  reports values above 100 %.
+- **Sealed runoff that enters storm drains (%)**: drains lead to the nearest stream cell
+  downhill. The rest crosses the land surface and can soak in further on.
+
+The main [README](../README.md#leaves-and-sealed-ground) explains the method and where the
+default values come from.
+
+### Base of the soil column
+
+| Choice | What it does |
+|---|---|
+| Slowly permeable base | drains up to the rate given in mm/day, so water tables can form (default 0.864) |
+| Free drainage | deep water table |
+| Sealed base | no flow |
+| Fixed water table | at the depth you give |
+
+*Lateral conductivity ÷ vertical conductivity* speeds up flow along the water table, for
+soils with cracks, pipes or field drains.
+
+### Groundwater, stream, outlet and gauges
+
+- **Groundwater store**: holds water that drains through the base and releases it slowly to
+  the stream. When it is off, that water leaves the model.
+- **Catchment outlet**: click a point on the main stream. The plugin simulates only the area
+  that drains to it, switches the stream on and records discharge. The point moves to the
+  largest stream within two cells. The log reports the area, so check it against the area
+  you expect.
+- **Flow gauges**: an optional point layer, with a name field, for other places on the stream.
+- **Smallest upslope area with a stream**: controls how far streams reach uphill. Run
+  *Prepare / preview model inputs* to see the network first.
+
+A *Spatial config JSON* (advanced) replaces all the column, base, groundwater, stream and
+numerics settings in the dialog. An outlet still switches the stream on.
 
 ### Weather
 
@@ -206,13 +250,30 @@ These rasters are on the DEM grid, with NoData outside the DEM:
 | `cumulative_runon_infiltration_mm.tif` | ponded / run-on surface water that re-infiltrated |
 | `cumulative_pond_evaporation_mm.tif` | ponded surface water that evaporated |
 | `cumulative_lateral_outflow_mm.tif` | total subsurface lateral outflow |
+| `water_table_depth_m.tif` | water table depth at the end (NoData where the base is unsaturated) |
+| `cumulative_interception_mm.tif` | rain that evaporated from wet leaves |
+| `cumulative_sealed_runoff_mm.tif` | runoff from sealed ground, including what entered drains |
+| `stream_network.tif` | stream cells, when the stream is on |
+
+Layers with nothing in them are saved but not loaded.
 
 The output folder also holds:
 
-- `spatial_diagnostics.csv`, the domain means for each step;
+- `spatial_diagnostics.csv`, the domain means and water balance for each step;
+- `discharge.csv`, stream flow (m³/s) at the outlet and gauges, when an outlet is given;
 - `forcing_used.csv`;
 - if *Also save per-step arrays and render MP4 animations* is on (it needs
   ffmpeg), the per-step `.npy` arrays and the MP4s.
+
+## Changes in 0.2
+
+- New settings: interception, sealed ground, storm drains, base of the column, lateral flow,
+  groundwater, stream, outlet and gauges.
+- The *Vegetation type edits* table has three more columns. Saved models that fill more than
+  one row of it need the rows entering again.
+- `urban` now means 80 % sealed with grass between, and there is a new `suburban` type. If
+  your own vegetation file sets a low `pet_scale` for `urban` to stand for sealing, remove it.
+- Results differ from 0.1, which used an older soil solver.
 
 ## Tests
 

@@ -16,6 +16,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+import land_surface
 import richards
 
 
@@ -37,13 +38,13 @@ class VegetationType:
     # the 1st (waterlogging), full between the 2nd and 3rd, and falls to zero at
     # the 4th (wilting).  Equal 1st and 2nd values switch waterlogging stress off.
     stress_heads_m: tuple[float, float, float, float] = (-0.1, -0.25, -5.0, -150.0)
-
-    def split_demand(self, pet: float) -> tuple[float, float]:
-        """Split PET into (transpiration, soil evaporation) demand."""
-        demand = max(pet, 0.0) * self.pet_scale
-        if self.rooting_depth_m <= 0.0:
-            return 0.0, demand
-        return demand * self.canopy_cover, demand * (1.0 - self.canopy_cover)
+    # Rain the leaves can hold, per unit area of canopy
+    interception_capacity_mm: float = 0.0
+    # Lowest drying rate of wet leaves.  Tall, rough canopies take heat from the
+    # wind, so they dry in winter and at night when PET is close to zero
+    wet_canopy_evaporation_mm_h: float = 0.0
+    # Share of the ground covered by roofs, roads and paving (0-1)
+    sealed_fraction: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -60,6 +61,7 @@ VEGETATION_LIBRARY: dict[str, VegetationType] = {
         pet_scale=1.0,
         description="Short managed or natural grass sward.",
         stress_heads_m=(-0.1, -0.25, -8.0, -80.0),
+        interception_capacity_mm=0.5,
     ),
     "broadleaf_woodland": VegetationType(
         name="broadleaf_woodland",
@@ -67,6 +69,8 @@ VEGETATION_LIBRARY: dict[str, VegetationType] = {
         pet_scale=1.1,
         description="Deciduous broadleaf trees (oak, ash, beech, etc.).",
         stress_heads_m=(-0.1, -0.25, -10.0, -150.0),
+        interception_capacity_mm=1.0,
+        wet_canopy_evaporation_mm_h=0.07,
     ),
     "coniferous_woodland": VegetationType(
         name="coniferous_woodland",
@@ -74,6 +78,8 @@ VEGETATION_LIBRARY: dict[str, VegetationType] = {
         pet_scale=1.05,
         description="Evergreen coniferous plantation or native forest.",
         stress_heads_m=(-0.1, -0.25, -10.0, -150.0),
+        interception_capacity_mm=1.2,
+        wet_canopy_evaporation_mm_h=0.15,
     ),
     "moorland": VegetationType(
         name="moorland",
@@ -81,6 +87,7 @@ VEGETATION_LIBRARY: dict[str, VegetationType] = {
         pet_scale=0.7,
         description="Upland heath and blanket bog dominated by heather and sedge.",
         stress_heads_m=(0.0, 0.0, -5.0, -150.0),
+        interception_capacity_mm=0.8,
     ),
     "wheat": VegetationType(
         name="wheat",
@@ -88,6 +95,7 @@ VEGETATION_LIBRARY: dict[str, VegetationType] = {
         pet_scale=1.0,
         description="Winter or spring wheat cereal crop.",
         stress_heads_m=(0.0, -0.01, -9.0, -160.0),
+        interception_capacity_mm=0.6,
     ),
     "maize": VegetationType(
         name="maize",
@@ -95,6 +103,7 @@ VEGETATION_LIBRARY: dict[str, VegetationType] = {
         pet_scale=1.15,
         description="Silage or grain maize.",
         stress_heads_m=(-0.15, -0.3, -6.0, -80.0),
+        interception_capacity_mm=0.6,
     ),
     "oilseed_rape": VegetationType(
         name="oilseed_rape",
@@ -102,6 +111,7 @@ VEGETATION_LIBRARY: dict[str, VegetationType] = {
         pet_scale=1.0,
         description="Winter oilseed rape (canola).",
         stress_heads_m=(-0.1, -0.25, -6.0, -150.0),
+        interception_capacity_mm=0.6,
     ),
     "sugar_beet": VegetationType(
         name="sugar_beet",
@@ -109,6 +119,7 @@ VEGETATION_LIBRARY: dict[str, VegetationType] = {
         pet_scale=1.0,
         description="Sugar beet root crop.",
         stress_heads_m=(-0.1, -0.25, -6.0, -160.0),
+        interception_capacity_mm=0.6,
     ),
     "potato": VegetationType(
         name="potato",
@@ -116,6 +127,7 @@ VEGETATION_LIBRARY: dict[str, VegetationType] = {
         pet_scale=1.05,
         description="Potato tuber crop.",
         stress_heads_m=(-0.1, -0.25, -6.0, -160.0),
+        interception_capacity_mm=0.6,
     ),
     "bare_soil": VegetationType(
         name="bare_soil",
@@ -125,9 +137,21 @@ VEGETATION_LIBRARY: dict[str, VegetationType] = {
     ),
     "urban": VegetationType(
         name="urban",
-        rooting_depth_m=0.10,
-        pet_scale=0.2,
-        description="Urban or suburban mix with mostly impervious surfaces.",
+        rooting_depth_m=0.30,
+        pet_scale=1.0,
+        description="Dense built-up area: mostly sealed, the rest is grass.",
+        stress_heads_m=(-0.1, -0.25, -8.0, -80.0),
+        sealed_fraction=0.8,
+        interception_capacity_mm=0.5,
+    ),
+    "suburban": VegetationType(
+        name="suburban",
+        rooting_depth_m=0.30,
+        pet_scale=1.0,
+        description="Houses with gardens: about half sealed, the rest is grass.",
+        stress_heads_m=(-0.1, -0.25, -8.0, -80.0),
+        sealed_fraction=0.5,
+        interception_capacity_mm=0.5,
     ),
 }
 
@@ -180,6 +204,13 @@ class SimulationConfig:
     initial_water_table_depth_m: Optional[float] = None
     latitude: Optional[float] = None
     longitude: Optional[float] = None
+    # Leaves and sealed ground (see land_surface.py)
+    interception: bool = True
+    sealed_surfaces: bool = True
+    sealed_storage_mm: float = 0.5       # water held on roofs and roads
+    # Share of sealed runoff that enters storm drains, which lead to the nearest
+    # stream reach.  The rest runs over the land surface
+    storm_drain_share: float = 0.0
     # Accepted so that older configuration files still load.  The implicit
     # solver derives infiltration and evaporation limits from the soil physics.
     min_theta_buffer: Optional[float] = None
@@ -431,6 +462,7 @@ def run_simulation(
     stress = vegetation.stress_heads_m if vegetation else VegetationType("", 0.0).stress_heads_m
     theta_s_layers = np.broadcast_to(soil.theta_s, (nz,))
 
+    land = land_surface.LandSurface([vegetation], sim)
     head = sim.initial_heads(depth_m)
     storage = richards.storage_m(head, soil, dz, sim.specific_storage_per_m)
     pond = 0.0
@@ -446,18 +478,24 @@ def run_simulation(
         pet = float(row["pet_mm_h"])
         timestamp = row["timestamp"] if "timestamp" in forcing.columns else pd.NaT
 
-        # Standing water evaporates first; the rest of the demand acts on soil and plants
-        pet_rate = max(pet, 0.0) / to_mm_h
-        pond_evap = min(pond, pet_rate * duration_s)
+        # Leaves and sealed ground take their share of the rain first
+        held_before = float(land.storage_m()[0])
+        top = land.step([max(rain, 0.0) / to_mm_h], [max(pet, 0.0) / to_mm_h], duration_s)
+        interception_evap = float(top.interception_evaporation_m[0])
+        sealed_evap = float(top.sealed_evaporation_m[0])
+        sealed_runoff = float(top.sealed_runoff_m[0] + top.storm_drain_m[0])
+
+        # Standing water evaporates next; the rest of the demand acts on soil and plants
+        demand = float(top.open_demand[0])
+        pond_evap = min(pond, demand * duration_s)
         pond_start, pond = pond, pond - pond_evap
-        left = pet_rate - pond_evap / duration_s
-        transpiration, soil_evaporation = vegetation.split_demand(left) if vegetation else (0.0, left)
+        left = max(demand - pond_evap / duration_s, 0.0)
 
         step = richards.advance(
             head, soil, dz, duration_s,
-            rain_m_per_s=rain / to_mm_h,
-            soil_evaporation_demand_m_per_s=soil_evaporation,
-            transpiration_demand_m_per_s=transpiration,
+            rain_m_per_s=float(top.ground_rain_m[0]) / duration_s,
+            soil_evaporation_demand_m_per_s=left * float(top.soil_factor[0]),
+            transpiration_demand_m_per_s=left * float(top.plant_factor[0]),
             root_share=roots, stress_heads_m=stress,
             ponded_m=pond, max_ponding_m=sim.max_ponding_m,
             slope_factor_per_m=slope_factor,
@@ -465,16 +503,18 @@ def run_simulation(
             max_substep_s=sim.max_substep_seconds, min_substep_s=sim.min_substep_seconds,
             dtheta_target=sim.max_dtheta_per_substep,
             specific_storage_per_m=sim.specific_storage_per_m,
+            open_share=float(land.open_share[0]),
         )
         head, pond = step.head_m, step.ponded_m
         elapsed_s += duration_s
         infiltrated_m += step.infiltration_m
         new_storage = richards.storage_m(head, soil, dz, sim.specific_storage_per_m)
-        storage_change = new_storage - storage + pond - pond_start
+        storage_change = new_storage - storage + pond - pond_start + float(land.storage_m()[0]) - held_before
         storage = new_storage
-        aet = step.soil_evaporation_m + step.transpiration_m + pond_evap
+        aet = step.soil_evaporation_m + step.transpiration_m + pond_evap + interception_evap + sealed_evap
+        runoff = step.runoff_m + sealed_runoff
         balance_error = (
-            step.rain_m - aet - step.runoff_m - step.drainage_m - step.lateral_out_m - storage_change
+            max(rain, 0.0) / to_mm_h * duration_s - aet - runoff - step.drainage_m - step.lateral_out_m - storage_change
         )
 
         profiles.append(pd.DataFrame({
@@ -494,13 +534,17 @@ def run_simulation(
             "aet_mm_h": aet * rate,
             "transpiration_mm_h": step.transpiration_m * rate,
             "soil_evaporation_mm_h": (step.soil_evaporation_m + pond_evap) * rate,
+            "interception_mm_h": interception_evap * rate,
+            "sealed_evaporation_mm_h": sealed_evap * rate,
             "infiltration_mm_h": step.infiltration_m * rate,
-            "runoff_mm_h": step.runoff_m * rate,
+            "runoff_mm_h": runoff * rate,
+            "sealed_runoff_mm_h": sealed_runoff * rate,
             "cumulative_infiltration_mm": infiltrated_m * 1000.0,
             "surface_net_downward_flux_mm_h": (step.infiltration_m - step.soil_evaporation_m) * rate,
             "bottom_drainage_mm_h": step.drainage_m * rate,
             "lateral_throughflow_mm_h": step.lateral_out_m * rate,
             "ponded_mm": pond * 1000.0,
+            "leaf_water_mm": float(land.canopy_store[0]) * 1000.0,
             "water_table_depth_m": richards.water_table_depth(head, dz),
             "storage_change_mm": storage_change * 1000.0,
             "balance_error_mm": balance_error * 1000.0,

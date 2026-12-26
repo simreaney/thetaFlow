@@ -182,6 +182,20 @@ def read_raster_int(
     return data
 
 
+def read_raster_float(raster_path: Path, reference_meta: RasterMeta) -> np.ndarray:
+    """Read a continuous GeoTIFF (e.g. sealed share) and average it onto the
+    *reference_meta* grid.  Cells without data are NaN."""
+    _require_rasterio()
+    data = np.full((reference_meta.nrows, reference_meta.ncols), np.nan)
+    with rasterio.open(raster_path) as src:
+        reproject(
+            source=rasterio.band(src, 1), destination=data,
+            src_transform=src.transform, src_crs=src.crs, src_nodata=src.nodata,
+            dst_transform=reference_meta.transform, dst_crs=reference_meta.crs,
+            dst_nodata=np.nan, resampling=Resampling.average)
+    return data
+
+
 # ---------------------------------------------------------------------------
 # Vegetation / soil type mapping
 # ---------------------------------------------------------------------------
@@ -217,6 +231,8 @@ def load_vegetation_types(veg_types: "Path | dict") -> dict[str, object]:
             canopy_cover=float(entry.get("canopy_cover", base.canopy_cover if base else 1.0)),
             stress_heads_m=tuple(float(v) for v in entry.get(
                 "stress_heads_m", base.stress_heads_m if base else VegetationType("", 0.0).stress_heads_m)),
+            **{key: float(entry.get(key, getattr(base, key) if base else 0.0)) for key in (
+                "interception_capacity_mm", "wet_canopy_evaporation_mm_h", "sealed_fraction")},
         )
     return veg_lib
 

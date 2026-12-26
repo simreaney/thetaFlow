@@ -4,6 +4,7 @@ import numpy as np
 from osgeo import gdal
 from qgis.core import (
     QgsProcessingAlgorithm,
+    QgsProcessingException,
     QgsProcessingOutputRasterLayer,
     QgsProcessingParameterFolderDestination,
 )
@@ -13,7 +14,9 @@ from ..qgis_io import write_geotiff
 from ..resources import ICON_PATH
 from .common import VEG_COLOURS, ThetaFlowInputsMixin, load_on_completion
 
+import catchment  # noqa: E402
 import soil_depth as sd  # noqa: E402
+from land_surface import LandSurface  # noqa: E402
 from spatial_utils import (  # noqa: E402
     build_depression_storage_grid,
     build_friction_factor_grid,
@@ -59,6 +62,8 @@ class PrepareInputsAlgorithm(ThetaFlowInputsMixin, QgsProcessingAlgorithm):
             "• soil_<property>.tif – one band per soil layer (band descriptions give depths)\n"
             "• vegetation_class.tif – vegetation type per cell (labelled palette)\n"
             "• rooting_depth_m.tif, pet_scale.tif, friction_factor.tif\n"
+            "• interception_capacity_mm.tif, sealed_fraction.tif, depression_storage_mm.tif\n"
+            "• stream_network.tif, when the stream is on or an outlet is given\n"
             "Ks is written in m/s."
         )
 
@@ -72,7 +77,9 @@ class PrepareInputsAlgorithm(ThetaFlowInputsMixin, QgsProcessingAlgorithm):
             self.addOutput(QgsProcessingOutputRasterLayer(f"SOIL_{prop.upper()}", f"Soil {prop} by layer"))
         for key, label in (("VEGETATION_CLASS", "Vegetation type"), ("ROOTING_DEPTH", "Rooting depth (m)"),
                            ("PET_SCALE", "PET scale"), ("FRICTION_FACTOR", "Darcy–Weisbach friction factor"),
-                           ("DEPRESSION_STORAGE", "Depression storage (mm)")):
+                           ("DEPRESSION_STORAGE", "Depression storage (mm)"),
+                           ("INTERCEPTION_CAPACITY", "Rain held by leaves (mm)"),
+                           ("SEALED_FRACTION", "Sealed fraction"), ("STREAM_NETWORK", "Stream network")):
             self.addOutput(QgsProcessingOutputRasterLayer(key, label))
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802 (QGIS API name)
@@ -104,6 +111,11 @@ class PrepareInputsAlgorithm(ThetaFlowInputsMixin, QgsProcessingAlgorithm):
         veg_class = np.array([[index[v.name] for v in row] for row in veg_grid], dtype=float)
         rooting = np.array([[v.rooting_depth_m for v in row] for row in veg_grid], dtype=float)
         pet_scale = np.array([[v.pet_scale for v in row] for row in veg_grid], dtype=float)
+        sim = inputs.cfg.simulation
+        try:
+            land = LandSurface([v for row in veg_grid for v in row], sim, inputs.sealed_fraction)
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
         friction = build_friction_factor_grid(
             codes, inputs.veg_types, inputs.code_map,
             overrides=inputs.cfg.darcy_weisbach_f_overrides or None,
@@ -135,9 +147,23 @@ class PrepareInputsAlgorithm(ThetaFlowInputsMixin, QgsProcessingAlgorithm):
             ("FRICTION_FACTOR", "friction_factor.tif", friction, "Darcy–Weisbach friction factor", "YlOrBr"),
             ("DEPRESSION_STORAGE", "depression_storage_mm.tif", depression * 1000.0,
              "Depression storage (mm)", "YlGnBu"),
+            ("INTERCEPTION_CAPACITY", "interception_capacity_mm.tif",
+             land.canopy_capacity_m.reshape(mask.shape) * 1000.0, "Rain held by leaves (mm)", "Greens"),
+            ("SEALED_FRACTION", "sealed_fraction.tif", land.sealed.reshape(mask.shape), "Sealed fraction", "Greys"),
         ):
             outputs[key] = write_geotiff(os.path.join(out_dir, fname), data, spec, mask=mask)
             load_on_completion(context, outputs[key], label, key, ramp=ramp)
+
+        if inputs.cfg.channel.enabled:
+            try:
+                stream = catchment.Channel(inputs.dem, mask, spec.cell_size, inputs.cfg.channel, inputs.outlet)
+            except ValueError as exc:
+                raise QgsProcessingException(str(exc)) from exc
+            path = write_geotiff(os.path.join(out_dir, "stream_network.tif"),
+                                 stream.mask.astype(float), spec, mask=stream.mask)
+            outputs["STREAM_NETWORK"] = path
+            load_on_completion(context, path, "Stream network", "STREAM_NETWORK",
+                               palette=[(1, (30, 90, 200), "stream")])
 
         feedback.pushInfo(
             "Vegetation cells: " + ", ".join(

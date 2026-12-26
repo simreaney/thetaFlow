@@ -31,6 +31,7 @@ CORE_FILES = [
     "pet.py",
     "richards.py",
     "catchment.py",
+    "land_surface.py",
     "terrain.py",
     "weather_grid.py",
     "vegetation_types.json",

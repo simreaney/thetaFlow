@@ -36,6 +36,7 @@ import numpy as np
 import pandas as pd
 
 import catchment
+import land_surface
 import richards
 from catchment import ChannelConfig, GroundwaterConfig
 from simulate_soil_column import (
@@ -167,6 +168,7 @@ def run_spatial_simulation(
     progress_callback: Optional[Callable[[int, int], bool]] = None,
     render_animations: bool = True,
     depression_storage_grid: Optional[np.ndarray] = None,
+    sealed_fraction_grid: Optional[np.ndarray] = None,
     outlet: Optional[tuple[int, int]] = None,
     gauges: Optional[dict[str, tuple[int, int]]] = None,
     drainage_dem: Optional[np.ndarray] = None,
@@ -206,7 +208,9 @@ def run_spatial_simulation(
     depression_storage_grid : optional (nrows, ncols) microtopographic
         depression storage (m); replaces the values derived from vegetation
         types and ``cfg.depression_storage_m`` except where NaN
-
+    sealed_fraction_grid : optional (nrows, ncols) share of each cell covered
+        by roofs and roads (0-1); replaces the vegetation-type values except
+        where NaN
     outlet : (row, column) of the catchment outlet.  Every active cell must drain
         to it, and no water crosses the other edges.  Needs ``cfg.channel``
     gauges : {name: (row, column)} stream cells whose discharge is recorded
@@ -231,7 +235,8 @@ def run_spatial_simulation(
     (rainfall and saturation excess generated on each cell),
     ``cumulative_runon_infiltration_mm`` (ponded / run-on water that
     infiltrated), ``cumulative_pond_evaporation_mm`` (ponded water
-    evaporated), ``cumulative_lateral_out_mm``, ``depression_storage_m`` (nrows, ncols),
+    evaporated), ``cumulative_interception_mm`` (evaporated from wet leaves),
+    ``cumulative_sealed_runoff_mm``, ``sealed_fraction``, ``cumulative_lateral_out_mm``, ``depression_storage_m`` (nrows, ncols),
     ``diagnostics`` (DataFrame), ``timestamps`` (list),
     ``depth_m`` (nz,), ``n_steps`` and ``cancelled``.  Also
     ``water_table_depth_m`` (NaN where the column base is unsaturated),
@@ -390,16 +395,15 @@ def run_spatial_simulation(
             arr[idx] = value
     theta_r, theta_s, alpha, vg_n, ks, pore = soils
 
-    # Vegetation as arrays: demand factors, root shares and stress heads
-    transpiration_factor = np.zeros(ncells)
-    evaporation_factor = np.ones(ncells)
+    # Leaves, sealed ground, root shares and stress heads
+    land = land_surface.LandSurface(veg_list, base_sim, sealed_fraction_grid)
+    open_share = land.open_share
     roots = np.zeros((ncells, nz))
     stress = np.empty((ncells, 4))
     no_plant = VegetationType("", 0.0)
     root_cache: dict[float, np.ndarray] = {}
     for idx in range(ncells):
         veg = veg_list[idx] or no_plant
-        transpiration_factor[idx], evaporation_factor[idx] = veg.split_demand(1.0)
         depth = veg.rooting_depth_m
         if depth not in root_cache:
             root_cache[depth] = richards.root_fractions(nz, dz, depth)
@@ -435,12 +439,17 @@ def run_spatial_simulation(
         gw_storage[:] = initial_state["groundwater_m"]
         if channel is not None and initial_state.get("channel_m3") is not None:
             channel.volume[:] = initial_state["channel_m3"]
+        for store, key in ((land.canopy_store, "leaf_m"), (land.sealed_store, "sealed_m")):
+            if initial_state.get(key) is not None:   # older states do not have these
+                store[:] = initial_state[key]
     theta_grid = np.empty((ncells, nz))
     catchment.moisture(head_grid, theta_r, theta_s, alpha, vg_n, theta_grid)
 
     # Work arrays
     totals = np.zeros((ncells, richards.N_TOTALS))
     next_dt = np.full(ncells, 10.0)
+    if initial_state is not None and initial_state.get("substep_s") is not None:
+        next_dt[:] = initial_state["substep_s"]
     lateral_out = np.zeros(ncells)
     lateral_in = np.zeros(ncells)
     seepage = np.zeros(ncells)
@@ -510,6 +519,8 @@ def run_spatial_simulation(
     cum_lateral_m = np.zeros((nrows, ncols))
     cum_runon_inf_m = np.zeros((nrows, ncols))
     cum_pond_evap_m = np.zeros((nrows, ncols))
+    cum_interception_m = np.zeros((nrows, ncols))
+    cum_sealed_runoff_m = np.zeros((nrows, ncols))
 
     print("Starting simulation…")
     t_wall_start = time.monotonic()
@@ -520,10 +531,16 @@ def run_spatial_simulation(
         step_start = time.monotonic()
         storage_before = {
             "soil": soil_storage, "surface": float(flow_depth[active_mask].mean()),
-            "groundwater": float(gw_storage[active_flat].mean()), "channel": _channel_storage()}
+            "groundwater": float(gw_storage[active_flat].mean()), "channel": _channel_storage(),
+            "leaf": float(land.canopy_store[active_flat].mean()),
+            "sealed": float(land.sealed_store[active_flat].mean())}
 
         pet_rate = np.where(active_mask, np.maximum(pet_grid, 0.0), 0.0).ravel() / 1000.0 / 3600.0
         rain_rate = np.where(active_mask, np.maximum(rain_grid, 0.0), 0.0).ravel() / 1000.0 / 3600.0
+
+        # --- 0. Leaves and sealed ground take their share of the rain first ---
+        top = land.step(rain_rate, pet_rate, dt_s)
+        ground_rain = top.ground_rain_m / dt_s
         pond = flow_depth.ravel().copy()
         for total in step_sums.values():
             total[:] = 0.0
@@ -545,18 +562,18 @@ def run_spatial_simulation(
             pond += seepage
 
             # --- 2. Standing water evaporates first; the rest of PET acts on soil and plants ---
-            pond_evap = np.minimum(pond, pet_rate * turn_s)
+            pond_evap = np.minimum(pond, top.open_demand * turn_s)
             pond -= pond_evap
-            demand = np.maximum(pet_rate - pond_evap / turn_s, 0.0)
+            demand = np.maximum(top.open_demand - pond_evap / turn_s, 0.0)
 
             # --- 3. Soil columns; standing water can infiltrate through the step ---
             richards.advance_cells(
                 active_cells, head_grid, dz, theta_r, theta_s, alpha, vg_n, ks, pore,
-                float(base_sim.specific_storage_per_m), float(turn_s), rain_rate,
-                demand * evaporation_factor, demand * transpiration_factor, roots, stress,
+                float(base_sim.specific_storage_per_m), float(turn_s), ground_rain,
+                demand * top.soil_factor, demand * top.plant_factor, roots, stress,
                 pond, 1.0e9, no_source, zeros,
                 lower, lower_value, float(base_sim.max_substep_seconds), float(base_sim.min_substep_seconds),
-                float(base_sim.max_dtheta_per_substep), next_dt, totals)
+                float(base_sim.max_dtheta_per_substep), next_dt, totals, open_share)
             failed = np.flatnonzero(totals[:, richards.T_FAILED] * active_flat)
             if failed.size:
                 r, c = divmod(int(failed[0]), ncols)
@@ -581,10 +598,15 @@ def run_spatial_simulation(
         # on the surface; the rest is new runoff, supplied evenly over the step.
         surface_water = pond.reshape(nrows, ncols)
         rain_m = rain_rate.reshape(nrows, ncols) * dt_s
-        infiltrated_m = flow_depth + rain_m + seepage_m - pond_evap_m - surface_water
+        interception_m, sealed_evap_m, sealed_runoff_m, storm_drain_m = (
+            a.reshape(nrows, ncols) for a in (
+                top.interception_evaporation_m, top.sealed_evaporation_m, top.sealed_runoff_m, top.storm_drain_m))
+        infiltrated_m = flow_depth + top.ground_rain_m.reshape(nrows, ncols) + seepage_m - pond_evap_m - surface_water
         standing_m = np.maximum(flow_depth - pond_evap_m, 0.0)
         runon_infiltrated_m = np.clip(infiltrated_m, 0.0, standing_m)
         surface_start = np.minimum(standing_m - runon_infiltrated_m, surface_water)
+        # Runoff from roofs and roads joins here; it can soak in further downhill
+        surface_water = surface_water + sealed_runoff_m
         runoff_grid = (surface_water - surface_start) / dt_s
         surface_before = float(surface_water.sum())
         flow_depth, vx, vy, captured_m = route_surface_water(
@@ -603,12 +625,15 @@ def run_spatial_simulation(
         # --- 6. Stream channel ---
         channel_out_m3 = 0.0
         lost_baseflow_m = float(baseflow.sum())
+        lost_drains_m = float(top.storm_drain_m.sum())
         if channel is not None:
             to_reach = (captured_m + to_channel_m).ravel() * cell_area
             inflow = to_reach[channel.cells].copy()
             linked = channel.drains_to >= 0
-            np.add.at(inflow, channel.drains_to[linked], baseflow[linked] * cell_area)
+            np.add.at(inflow, channel.drains_to[linked],
+                      (baseflow + top.storm_drain_m)[linked] * cell_area)
             lost_baseflow_m = float(baseflow[~linked].sum())
+            lost_drains_m = float(top.storm_drain_m[~linked].sum())
             channel_out_m3 = channel.route(inflow, dt_s)
             for name, reach in gauge_reach.items():
                 discharge[name].append(float(channel.discharge[reach]))
@@ -623,15 +648,22 @@ def run_spatial_simulation(
             "rainfall_mm": mean(rain_m) * mm,
             "soil_et_mm": mean(aet_m) * mm,
             "pond_evaporation_mm": mean(pond_evap_m) * mm,
+            "interception_mm": mean(interception_m) * mm,
+            "sealed_evaporation_mm": mean(sealed_evap_m) * mm,
             "surface_outflow_mm": outflow_m / n_active * mm,
             "channel_outflow_mm": channel_out_m3 / cell_area / n_active * mm,
             "drainage_mm": mean(drainage_m) * mm,
             "groundwater_outflow_mm": lost_baseflow_m / n_active * mm,
+            "storm_drain_outflow_mm": lost_drains_m / n_active * mm,
             "soil_storage_change_mm": (soil_storage - storage_before["soil"]) * mm,
             "surface_storage_change_mm": (mean(flow_depth) - storage_before["surface"]) * mm,
             "groundwater_storage_change_mm": (
                 float(gw_storage[active_flat].mean()) - storage_before["groundwater"]) * mm,
             "channel_storage_change_mm": (_channel_storage() - storage_before["channel"]) * mm,
+            "leaf_storage_change_mm": (
+                float(land.canopy_store[active_flat].mean()) - storage_before["leaf"]) * mm,
+            "sealed_storage_change_mm": (
+                float(land.sealed_store[active_flat].mean()) - storage_before["sealed"]) * mm,
         }
         # Drainage leaves the model unless the groundwater store catches it
         lost_below = 0.0 if cfg.groundwater.enabled else balance["drainage_mm"]
@@ -652,6 +684,8 @@ def run_spatial_simulation(
             "overland_to_channel_mm": mean(captured_m) * mm,
             "lateral_to_channel_mm": mean(to_channel_m) * mm,
             "return_flow_mm": mean(seepage_m) * mm,
+            "sealed_runoff_mm": mean(sealed_runoff_m + storm_drain_m) * mm,
+            "storm_drain_mm": mean(storm_drain_m) * mm,
             "baseflow_mm": float(baseflow[active_flat].mean()) * mm,
             "water_table_share": float(wet_base.mean()),
             **balance,
@@ -663,6 +697,8 @@ def run_spatial_simulation(
         cum_runoff_m += runoff_grid * dt_s
         cum_runon_inf_m += runon_infiltrated_m
         cum_pond_evap_m += pond_evap_m
+        cum_interception_m += interception_m
+        cum_sealed_runoff_m += sealed_runoff_m + storm_drain_m
         cum_lateral_m += lateral_out_m + to_channel_m
 
         # --- 8. Save arrays ---
@@ -728,6 +764,9 @@ def run_spatial_simulation(
         "cumulative_runoff_mm": cum_runoff_m * 1000.0,
         "cumulative_runon_infiltration_mm": cum_runon_inf_m * 1000.0,
         "cumulative_pond_evaporation_mm": cum_pond_evap_m * 1000.0,
+        "cumulative_interception_mm": cum_interception_m * 1000.0,
+        "cumulative_sealed_runoff_mm": cum_sealed_runoff_m * 1000.0,
+        "sealed_fraction": land.sealed.reshape(nrows, ncols).copy(),
         "cumulative_lateral_out_mm": cum_lateral_m * 1000.0,
         "diagnostics": diag_df,
         "timestamps": timestamps,
@@ -739,7 +778,9 @@ def run_spatial_simulation(
         "channel_mask": channel_mask,
         "state": {
             "head_m": head_grid.copy(), "flow_depth_m": flow_depth.copy(), "groundwater_m": gw_storage.copy(),
-            "channel_m3": channel.volume.copy() if channel else None},
+            "channel_m3": channel.volume.copy() if channel else None,
+            "leaf_m": land.canopy_store.copy(), "sealed_m": land.sealed_store.copy(),
+            "substep_s": next_dt.copy()},
         "n_steps": step,
         "cancelled": cancelled,
     }
@@ -764,6 +805,12 @@ def _build_parser() -> argparse.ArgumentParser:
              "Presets for UKCEH LCM, ESA WorldCover and CORINE are in landcover_maps/. "
              "If omitted, codes 1–11 are mapped to built-in vegetation types in order.",
     )
+    p.add_argument(
+        "--sealed", type=Path,
+        help="GeoTIFF of the sealed share of each cell (0-1, or 0-100 with --sealed-percent). "
+             "Replaces the vegetation-type values.",
+    )
+    p.add_argument("--sealed-percent", action="store_true", help="The --sealed raster is in percent.")
     p.add_argument(
         "--soil-types", type=Path, default=Path("soil_types_example.json"),
         help="Path to soil types JSON.",
@@ -822,28 +869,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _catchment_above(dem, meta, outlet_xy, gauges, parser):
-    """Snap the outlet and gauges to the drainage network and mask the catchment."""
-    import terrain
-
-    down, order = terrain.flow_network(dem)
-    area = terrain.accumulate(down, order, np.where(np.isfinite(dem), 1.0, 0.0))
-
-    def snap(name, x, y):
+    """Turn map coordinates into cells and find the catchment above the outlet."""
+    def cell(x, y):
         col, row = (int(np.floor(v)) for v in ~meta.transform * (float(x), float(y)))
-        if not (0 <= row < meta.nrows and 0 <= col < meta.ncols):
-            parser.error(f"{name} ({x}, {y}) is outside the DEM.")
-        r0, c0 = max(row - 2, 0), max(col - 2, 0)
-        window = area[r0:row + 3, c0:col + 3]
-        dr, dc = np.unravel_index(int(np.argmax(window)), window.shape)
-        return int(r0 + dr), int(c0 + dc)
+        return row, col
 
-    cell = snap("--outlet", *outlet_xy)
-    mask = terrain.upslope_mask(down, order, cell, dem.shape)
-    cells = {name: snap(f"--gauge {name}", x, y) for name, x, y in gauges}
-    for name, rc in cells.items():
-        if not mask[rc]:
-            parser.error(f"--gauge {name} is not upstream of the outlet.")
-    return cell, cells, mask
+    try:
+        return catchment.above_outlet(dem, cell(*outlet_xy), {n: cell(x, y) for n, x, y in gauges})
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 def main(argv: Optional[list[str]] = None) -> None:
@@ -907,7 +941,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     # -----------------------------------------------------------------------
     # Real data mode
     # -----------------------------------------------------------------------
-    from spatial_utils import read_dem, read_raster_int
+    from spatial_utils import read_dem, read_raster_float, read_raster_int
 
     print(f"Loading DEM: {args.dem}")
     dem, meta = read_dem(
@@ -936,6 +970,11 @@ def main(argv: Optional[list[str]] = None) -> None:
     if args.landcover:
         print(f"Loading land cover: {args.landcover}")
         landcover_codes = read_raster_int(args.landcover, meta)
+
+    sealed: Optional[np.ndarray] = None
+    if args.sealed:
+        print(f"Loading sealed share: {args.sealed}")
+        sealed = read_raster_float(args.sealed, meta) / (100.0 if args.sealed_percent else 1.0)
 
     soil_codes: Optional[np.ndarray] = None
     if args.soilmap:
@@ -992,6 +1031,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         n_workers=args.workers,
         default_vegetation=args.vegetation,
         active_mask=active_mask,
+        sealed_fraction_grid=sealed,
         outlet=outlet_cell,
         gauges=gauge_cells,
     )

@@ -1,7 +1,7 @@
 {
   "_comment": "CORINE Land Cover: level-3 codes (111-523) and Copernicus raster GRID_CODE values (1-44). Keys are raster codes, values are vegetation_types.json names.",
   "1": "urban",
-  "2": "urban",
+  "2": "suburban",
   "3": "urban",
   "4": "urban",
   "5": "urban",
@@ -45,7 +45,7 @@
   "43": "open_water",
   "44": "open_water",
   "111": "urban",
-  "112": "urban",
+  "112": "suburban",
   "121": "urban",
   "122": "urban",
   "123": "urban",

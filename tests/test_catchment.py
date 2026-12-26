@@ -121,7 +121,7 @@ def _drains(dt, hours, multiplier=40.0, rain=1.0, soil=SANDY, wet_hours=None, dx
         richards.advance_cells(
             np.arange(ncols), heads, dz, *_params(soil, ncols, nz), 1e-4, dt, np.full(ncols, rate), zero, zero,
             np.zeros((ncols, nz)), np.zeros((ncols, 4)), zero, 0.0, np.zeros((ncols, nz)), zero,
-            richards.NO_FLOW, 0.0, 900.0, 1e-3, 0.01, warm, totals)
+            richards.NO_FLOW, 0.0, 900.0, 1e-3, 0.01, warm, totals, np.ones(ncols))
     return heads[:, -1] + 0.5 * dz, flow
 
 
@@ -237,7 +237,7 @@ def test_restart_continues_the_same_run(tmp_path, catchment_cfg):
     whole = run(tmp_path, dem, catchment_cfg, rain, outlet=outlet)
     first = run(tmp_path, dem, catchment_cfg, rain[:24], outlet=outlet)
     second = run(tmp_path, dem, catchment_cfg, rain[24:], outlet=outlet, initial_state=first["state"])
-    np.testing.assert_allclose(second["discharge_m3_s"]["outlet"], whole["discharge_m3_s"]["outlet"][24:], rtol=1e-3)
+    np.testing.assert_allclose(second["discharge_m3_s"]["outlet"], whole["discharge_m3_s"]["outlet"][24:], rtol=1e-9)
 
 
 def test_thread_count_does_not_change_results(tmp_path, catchment_cfg):

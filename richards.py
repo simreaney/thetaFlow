@@ -125,14 +125,16 @@ def advance_column(
     head, dz, thr, ths, alpha, n, ks, ell, ss,
     duration, rain, evap_demand, transp_demand, roots, stress,
     pond0, max_pond, lateral_in, slope_factor,
-    lower, lower_value, dt_max, dt_min, dtheta_target, dt_start, totals,
+    lower, lower_value, dt_max, dt_min, dtheta_target, dt_start, totals, open_share=1.0,
 ):
     """Advance one column by *duration* seconds.
 
     *head* and *totals* are updated in place.  ``lateral_in`` is a prescribed
     source per layer (m/s of water depth, negative removes water);
     ``slope_factor`` is sin(slope)/length for the hillslope-block drainage
-    term.  Returns the last accepted sub-step for a warm start.
+    term.  ``open_share`` is the part of the surface that is not sealed: water
+    enters and leaves the soil surface only there.  Returns the last accepted
+    sub-step for a warm start.
     """
     nz = head.size
     for i in range(N_TOTALS):
@@ -182,19 +184,19 @@ def advance_column(
 
             # --- Surface: rain/evaporation demand, limited by the soil ---
             dq_top = 0.0
-            kw = 0.5 * (ks[0] + k[0])
+            kw = 0.5 * (ks[0] + k[0]) * open_share
             limit = kw * ((pond - h[0]) / half + 1.0)
             if wanted >= limit:              # surface saturated: ponding or seepage
                 q_top = limit
-                dq_top = -kw / half + 0.5 * dk[0] * ((pond - h[0]) / half + 1.0)
+                dq_top = -kw / half + 0.5 * open_share * dk[0] * ((pond - h[0]) / half + 1.0)
             else:
                 q_top = wanted
                 if wanted < 0.0:             # drying: soil may not keep up with demand
-                    kd = 0.5 * (k_air + k[0])
+                    kd = 0.5 * (k_air + k[0]) * open_share
                     lift = min(kd * ((H_AIR_DRY - h[0]) / half + 1.0), 0.0)
                     if wanted < lift:
                         q_top = lift
-                        dq_top = -kd / half + 0.5 * dk[0] * ((H_AIR_DRY - h[0]) / half + 1.0)
+                        dq_top = -kd / half + 0.5 * open_share * dk[0] * ((H_AIR_DRY - h[0]) / half + 1.0)
 
             # --- Base ---
             dq_bot = 0.0
@@ -328,7 +330,7 @@ def advance_cells(
     cells, heads, dz, thr, ths, alpha, n, ks, ell, ss,
     duration, rain, evap_demand, transp_demand, roots, stress,
     ponds, max_pond, lateral_in, slope_factor,
-    lower, lower_value, dt_max, dt_min, dtheta_target, dt_start, totals,
+    lower, lower_value, dt_max, dt_min, dtheta_target, dt_start, totals, open_share,
 ):
     """Run :func:`advance_column` for many independent cells in parallel."""
     for j in prange(cells.size):
@@ -337,7 +339,7 @@ def advance_cells(
             heads[c], dz, thr[c], ths[c], alpha[c], n[c], ks[c], ell[c], ss,
             duration, rain[c], evap_demand[c], transp_demand[c], roots[c], stress[c],
             ponds[c], max_pond, lateral_in[c], slope_factor[c],
-            lower, lower_value, dt_max, dt_min, dtheta_target, dt_start[c], totals[c])
+            lower, lower_value, dt_max, dt_min, dtheta_target, dt_start[c], totals[c], open_share[c])
 
 
 # ---------------------------------------------------------------------------
@@ -408,6 +410,7 @@ def advance(
     dtheta_target: float = 0.01,
     specific_storage_per_m: float = 1.0e-4,
     first_substep_s: float = 10.0,
+    open_share: float = 1.0,
 ) -> ColumnStep:
     """Advance one soil column.  *soil* is a ``SoilProperties``; its fields may
     be scalars or per-layer arrays.  Raises ``RuntimeError`` if the solver
@@ -424,7 +427,8 @@ def advance(
         float(soil_evaporation_demand_m_per_s), float(transpiration_demand_m_per_s), roots,
         np.array(stress_heads_m, dtype=float), float(ponded_m), float(max_ponding_m), lateral,
         float(slope_factor_per_m), LOWER_BOUNDARIES[lower_boundary], float(lower_value),
-        float(max_substep_s), float(min_substep_s), float(dtheta_target), float(first_substep_s), totals)
+        float(max_substep_s), float(min_substep_s), float(dtheta_target), float(first_substep_s), totals,
+        float(open_share))
     if totals[T_FAILED]:
         raise RuntimeError(
             "The soil solver did not converge. Check the soil properties, or use thinner layers.")
