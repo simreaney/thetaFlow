@@ -36,7 +36,7 @@ class FetchWeatherAlgorithm(QgsProcessingAlgorithm):
     def shortHelpString(self):  # noqa: N802 (QGIS API name)
         return (
             "Downloads hourly rainfall and temperature for the recent past and the forecast "
-            "from Open-Meteo (no API key needed) and estimates PET with Hargreaves–Samani.\n\n"
+            "from Open-Meteo (no API key needed) and takes PET from its hourly FAO-56 reference evapotranspiration.\n\n"
             "• Centroid: one series at the centre of the extent, written as a CSV that can be "
             "used directly as the weather CSV of the simulation.\n"
             "• Grid: an n × n set of points across the extent, written in long format "

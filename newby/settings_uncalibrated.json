@@ -1,0 +1,32 @@
+{
+  "_comment": "Uncalibrated first guess for Newby Beck: textbook clay loam (Carsel & Parrish 1988) everywhere. Not fitted to the observed flow.",
+  "soil": {
+    "theta_r": 0.095,
+    "theta_s": 0.41,
+    "alpha_per_m": 1.9,
+    "n": 1.31,
+    "ks_m_per_s": 7.22e-07,
+    "pore_connectivity": 0.5
+  },
+  "column": {
+    "nz": 20,
+    "dz_m": 0.05
+  },
+  "simulation": {
+    "initial_water_table_depth_m": 0.7,
+    "lower_boundary": "limited_drainage",
+    "base_conductivity_m_per_s": 1e-08
+  },
+  "lateral_ks_multiplier": 20.0,
+  "groundwater": {
+    "enabled": true,
+    "residence_days": 60.0,
+    "initial_storage_mm": 20.0
+  },
+  "channel": {
+    "enabled": true,
+    "threshold_km2": 0.25,
+    "manning_n": 0.05,
+    "bed_depth_m": 1.0
+  }
+}
