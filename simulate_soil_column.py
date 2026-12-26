@@ -417,7 +417,9 @@ def one_substep(
         aet_flux = float(np.sum(aet_sink) * dz_m)
         surface_et_flux = 0.0
     else:
-        # Legacy surface-layer evaporation
+        # Surface-layer evaporation, scaled for the cover type (e.g. bare soil)
+        if vegetation is not None:
+            pet_flux *= vegetation.pet_scale
         available_evap = max((theta[0] - (_surface(soil.theta_r) + min_theta_buffer)) * dz_m / dt_s, 0.0)
         aet_flux = min(pet_flux, available_evap)
         surface_et_flux = aet_flux
@@ -526,6 +528,8 @@ def estimate_stable_dt_seconds(
         )
         surface_et_flux = 0.0
     else:
+        if vegetation is not None:
+            pet_flux *= vegetation.pet_scale
         available_evap_rate = max(
             (theta[0] - (_surface(soil.theta_r) + min_theta_buffer)) * dz_m / max_dt_seconds, 0.0
         )
@@ -616,7 +620,8 @@ def run_simulation(
         rain = float(row["rainfall_mm_h"])
         pet = float(row["pet_mm_h"])
 
-        step_diag: Optional[dict[str, float]] = None
+        step_totals: Optional[dict[str, float]] = None
+        storage_before = float(np.sum(state.theta) * column.dz_m)
         remaining_s = duration_s
         n_iter = 0
         while remaining_s > 0.0:
@@ -646,7 +651,7 @@ def run_simulation(
             )
             dt_s = min(candidate_max_dt, stable_dt, remaining_s)
 
-            state, step_diag, cumulative_infiltration_m = one_substep(
+            state, diag, cumulative_infiltration_m = one_substep(
                 state,
                 soil,
                 sim,
@@ -667,11 +672,23 @@ def run_simulation(
                     "Reduce max_substep_seconds or max_dtheta_per_substep."
                 )
 
+            if step_totals is None:
+                step_totals = dict.fromkeys(diag, 0.0)
+            for key, value in diag.items():
+                step_totals[key] += value * dt_s
             elapsed_s += dt_s
             remaining_s -= dt_s
 
-        if step_diag is None:
+        if step_totals is None:
             continue
+        # Averages over the forcing step, so rate × duration gives the true total
+        step_diag = {key: value / duration_s for key, value in step_totals.items()}
+        storage_change = float(np.sum(state.theta) * column.dz_m) - storage_before
+        balance_error = duration_s * (
+            step_diag["rain_flux_m_per_s"] - step_diag["aet_flux_m_per_s"]
+            - step_diag["runoff_flux_m_per_s"] - step_diag["bottom_downward_flux_m_per_s"]
+            - step_diag["lateral_throughflow_flux_m_per_s"]
+        ) - storage_change
 
         conductivity = hydraulic_conductivity(state.head_m, soil)
 
@@ -703,12 +720,15 @@ def run_simulation(
                 "aet_mm_h": step_diag["aet_flux_m_per_s"] * 1000.0 * 3600.0,
                 "infiltration_mm_h": step_diag["infiltration_flux_m_per_s"] * 1000.0 * 3600.0,
                 "runoff_mm_h": step_diag["runoff_flux_m_per_s"] * 1000.0 * 3600.0,
-                "cumulative_infiltration_mm": step_diag["cumulative_infiltration_m"] * 1000.0,
+                "cumulative_infiltration_mm": cumulative_infiltration_m * 1000.0,
                 "surface_net_downward_flux_mm_h": step_diag["surface_net_downward_flux_m_per_s"]
                 * 1000.0
                 * 3600.0,
                 "bottom_drainage_mm_h": step_diag["bottom_downward_flux_m_per_s"] * 1000.0 * 3600.0,
                 "lateral_throughflow_mm_h": step_diag["lateral_throughflow_flux_m_per_s"] * 1000.0 * 3600.0,
+                "duration_hours": duration_s / 3600.0,
+                "storage_change_mm": storage_change * 1000.0,
+                "balance_error_mm": balance_error * 1000.0,
             }
         )
 
@@ -789,33 +809,41 @@ def plot_moisture_heatmap(
     plt.close(fig)
 
 
-def _hargreaves_pet_mm_h(timestamp: pd.Timestamp, temp_c: float, lat_rad: float) -> float:
-    """Hargreaves–Samani PET estimate (mm/h) for a single hourly record.
+OPENMETEO_HOURLY = "temperature_2m,precipitation,et0_fao_evapotranspiration"
 
-    Uses latitude-based extra-terrestrial radiation for the day of year. We
-    don't have Tmax/Tmin per hour so a conservative Trange of 1.0 is used
-    (gives a minimum PET estimate; still reasonable for soil moisture
-    simulation).
-    """
-    import math
 
-    day_of_year = timestamp.day_of_year
-    dr = 1.0 + 0.033 * math.cos(2.0 * math.pi * day_of_year / 365.0)
-    delta = 0.409 * math.sin(2.0 * math.pi * day_of_year / 365.0 - 1.39)
-    omega_s = math.acos(-math.tan(lat_rad) * math.tan(delta))
-    ra = (
-        24.0
-        * 60.0
-        / math.pi
-        * 0.0820
-        * dr
-        * (
-            omega_s * math.sin(lat_rad) * math.sin(delta)
-            + math.cos(lat_rad) * math.cos(delta) * math.sin(omega_s)
-        )
-    )  # MJ/m²/day
-    et0_mm_day = max(0.0023 * ra * (temp_c + 17.8) * 1.0, 0.0)
-    return et0_mm_day / 24.0
+def _openmeteo_pet(timestamps, temp_c, et0, lat: float, lon: float) -> np.ndarray:
+    """PET (mm/h): Open-Meteo's FAO-56 reference ET where it is supplied,
+    otherwise Hargreaves–Samani from the temperature."""
+    from pet import hargreaves_hourly
+
+    fallback = hargreaves_hourly(timestamps, temp_c, lat, lon)
+    if et0 is None or len(et0) != len(fallback):
+        return fallback
+    et0 = pd.to_numeric(pd.Series(et0), errors="coerce").to_numpy(dtype=float)
+    return np.maximum(np.where(np.isfinite(et0), et0, fallback), 0.0)
+
+
+def _openmeteo_hourly_frame(hourly: dict, lat: float, lon: float, suffix: str = "") -> pd.DataFrame:
+    """Convert an Open-Meteo ``hourly`` block to a forcing DataFrame."""
+    ts = pd.to_datetime(hourly.get("time", []), utc=True)
+
+    def column(name):
+        values = hourly.get(name + suffix)
+        return None if values is None else pd.to_numeric(pd.Series(values, dtype="object"), errors="coerce")
+
+    n = len(ts)
+    rain = column("precipitation")
+    temp = column("temperature_2m")
+    temp = pd.Series(np.zeros(n)) if temp is None else temp.interpolate(limit_direction="both").fillna(0.0)
+    if n == 0:
+        return pd.DataFrame(columns=["timestamp", "rainfall_mm_h", "pet_mm_h"])
+    return pd.DataFrame({
+        "timestamp": ts,
+        "rainfall_mm_h": np.zeros(n) if rain is None else rain.fillna(0.0).to_numpy(float),
+        "pet_mm_h": _openmeteo_pet(ts, temp.to_numpy(float),
+                                   column("et0_fao_evapotranspiration"), lat, lon),
+    })
 
 
 def fetch_openmeteo_forcing(
@@ -835,8 +863,8 @@ def fetch_openmeteo_forcing(
     * Up to 16 days of hourly forecast from the Open-Meteo Forecast API
       (``/v1/forecast``).
 
-    PET is estimated from the Hargreaves–Samani equation using temperature and
-    the latitude-based extra-terrestrial radiation for the day of year.
+    PET is Open-Meteo's hourly FAO-56 Penman–Monteith reference ET.  Hours
+    without it fall back to Hargreaves–Samani (temperature only).
 
     Parameters
     ----------
@@ -859,7 +887,6 @@ def fetch_openmeteo_forcing(
             "Install it with: pip install requests"
         ) from exc
 
-    import math
     from datetime import datetime, timezone, timedelta
 
     historical_days = max(1, min(int(historical_days), 100))
@@ -867,7 +894,7 @@ def fetch_openmeteo_forcing(
     FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
     ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 
-    rows: list[dict] = []
+    frames: list[pd.DataFrame] = []
 
     # ------------------------------------------------------------------
     # 1.  Forecast data (hourly, up to 16 days ahead)
@@ -875,7 +902,7 @@ def fetch_openmeteo_forcing(
     params_forecast = {
         "latitude": lat,
         "longitude": lon,
-        "hourly": "temperature_2m,precipitation",
+        "hourly": OPENMETEO_HOURLY,
         "timezone": "UTC",
     }
     fc: dict = {}
@@ -886,18 +913,7 @@ def fetch_openmeteo_forcing(
         resp.raise_for_status()
         fc = resp.json()
 
-    hourly_fc = fc.get("hourly", {})
-    times_fc = hourly_fc.get("time", [])
-    temps_fc = hourly_fc.get("temperature_2m", [])
-    precip_fc = hourly_fc.get("precipitation", [])
-
-    for t, temp, precip in zip(times_fc, temps_fc, precip_fc):
-        ts = pd.Timestamp(t, tz="UTC")
-        rows.append({
-            "timestamp": ts,
-            "rainfall_mm_h": float(precip) if precip is not None else 0.0,
-            "_temp_c": float(temp) if temp is not None else 0.0,
-        })
+    frames.append(_openmeteo_hourly_frame(fc.get("hourly", {}), lat, lon))
 
     # ------------------------------------------------------------------
     # 2.  Historical observed data via the archive endpoint
@@ -912,43 +928,23 @@ def fetch_openmeteo_forcing(
             "longitude": lon,
             "start_date": start_date,
             "end_date": end_date,
-            "hourly": "temperature_2m,precipitation",
+            "hourly": OPENMETEO_HOURLY,
             "timezone": "UTC",
         }
         resp_hist = requests.get(ARCHIVE_URL, params=params_hist, timeout=30)
         resp_hist.raise_for_status()
         hist = resp_hist.json()
 
-        hourly_hist = hist.get("hourly", {})
-        times_hist = hourly_hist.get("time", [])
-        temps_hist = hourly_hist.get("temperature_2m", [])
-        precip_hist = hourly_hist.get("precipitation", [])
-
-        for t, temp, precip in zip(times_hist, temps_hist, precip_hist):
-            ts = pd.Timestamp(t, tz="UTC")
-            rows.append({
-                "timestamp": ts,
-                "rainfall_mm_h": float(precip) if precip is not None else 0.0,
-                "_temp_c": float(temp) if temp is not None else 0.0,
-            })
+        frames.append(_openmeteo_hourly_frame(hist.get("hourly", {}), lat, lon))
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: could not fetch historical weather data from Open-Meteo archive: {exc}")
 
-    if not rows:
+    frames = [f for f in frames if not f.empty]
+    if not frames:
         raise ValueError("Open-Meteo returned no usable data.")
 
-    df = pd.DataFrame(rows)
+    df = pd.concat(frames, ignore_index=True)
     df = df.sort_values("timestamp").drop_duplicates(subset="timestamp").reset_index(drop=True)
-
-    # ------------------------------------------------------------------
-    # 3.  Estimate PET using Hargreaves–Samani simplified equation
-    # ------------------------------------------------------------------
-    lat_rad = math.radians(lat)
-    df["pet_mm_h"] = df.apply(
-        lambda row: _hargreaves_pet_mm_h(row["timestamp"], float(row["_temp_c"]), lat_rad),
-        axis=1,
-    )
-    df = df.drop(columns=["_temp_c"])
 
     print(
         f"Fetched {len(df)} hourly records from Open-Meteo "
@@ -971,7 +967,7 @@ def fetch_openmeteo_forcing_multi(
 
     Returns one DataFrame per point (same order as the inputs), each with
     ``timestamp``, ``rainfall_mm_h`` and ``pet_mm_h`` columns compatible with
-    :func:`read_forcing`.  PET is estimated with Hargreaves–Samani as in
+    :func:`read_forcing`.  PET is handled as in
     :func:`fetch_openmeteo_forcing`.
     """
     try:
@@ -982,15 +978,13 @@ def fetch_openmeteo_forcing_multi(
             "Install it with: pip install requests"
         ) from exc
 
-    import math
-
     if len(lats) != len(lons) or not lats:
         raise ValueError("lats and lons must be non-empty and the same length.")
 
     params = {
         "latitude": ",".join(f"{v:.5f}" for v in lats),
         "longitude": ",".join(f"{v:.5f}" for v in lons),
-        "hourly": "temperature_2m,precipitation",
+        "hourly": OPENMETEO_HOURLY,
         "timezone": "UTC",
         "past_days": max(0, min(int(past_days), 92)),
         "forecast_days": max(0, min(int(forecast_days), 16)),
@@ -1005,27 +999,11 @@ def fetch_openmeteo_forcing_multi(
         )
 
     frames: list[pd.DataFrame] = []
-    for lat, loc in zip(lats, locations):
-        hourly = loc.get("hourly", {})
-        df = pd.DataFrame(
-            {
-                "timestamp": pd.to_datetime(hourly.get("time", []), utc=True),
-                "rainfall_mm_h": pd.to_numeric(
-                    pd.Series(hourly.get("precipitation", []), dtype="float64")
-                ).fillna(0.0).to_numpy(),
-                "_temp_c": pd.to_numeric(
-                    pd.Series(hourly.get("temperature_2m", []), dtype="float64")
-                ).fillna(0.0).to_numpy(),
-            }
-        )
+    for lat, lon, loc in zip(lats, lons, locations):
+        df = _openmeteo_hourly_frame(loc.get("hourly", {}), lat, lon)
         if df.empty:
             raise ValueError("Open-Meteo returned no usable data.")
-        lat_rad = math.radians(lat)
-        df["pet_mm_h"] = [
-            _hargreaves_pet_mm_h(ts, float(t), lat_rad)
-            for ts, t in zip(df["timestamp"], df["_temp_c"])
-        ]
-        frames.append(df.drop(columns=["_temp_c"]))
+        frames.append(df)
 
     print(
         f"Fetched {len(frames[0])} hourly records for {len(frames)} point(s) from Open-Meteo "
@@ -1093,7 +1071,6 @@ def fetch_openmeteo_ensemble_forcing(
             "Install it with: pip install requests"
         ) from exc
 
-    import math
     from datetime import datetime, timezone, timedelta
 
     historical_days = max(1, min(int(historical_days), 100))
@@ -1102,12 +1079,11 @@ def fetch_openmeteo_ensemble_forcing(
     ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
     ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 
-    lat_rad = math.radians(lat)
 
     # ------------------------------------------------------------------
     # 1.  Historical observed data (shared across all members)
     # ------------------------------------------------------------------
-    hist_rows: list[dict] = []
+    hist_df = pd.DataFrame()
     now_utc = datetime.now(timezone.utc)
     end_date = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
     start_date = (now_utc - timedelta(days=historical_days)).strftime("%Y-%m-%d")
@@ -1117,29 +1093,16 @@ def fetch_openmeteo_ensemble_forcing(
             "longitude": lon,
             "start_date": start_date,
             "end_date": end_date,
-            "hourly": "temperature_2m,precipitation",
+            "hourly": OPENMETEO_HOURLY,
             "timezone": "UTC",
         }
         resp_hist = requests.get(ARCHIVE_URL, params=params_hist, timeout=30)
         resp_hist.raise_for_status()
         hist = resp_hist.json()
-        hourly_hist = hist.get("hourly", {})
-        for t, temp, precip in zip(
-            hourly_hist.get("time", []),
-            hourly_hist.get("temperature_2m", []),
-            hourly_hist.get("precipitation", []),
-        ):
-            ts = pd.Timestamp(t, tz="UTC")
-            temp_c = float(temp) if temp is not None else 0.0
-            hist_rows.append({
-                "timestamp": ts,
-                "rainfall_mm_h": float(precip) if precip is not None else 0.0,
-                "pet_mm_h": _hargreaves_pet_mm_h(ts, temp_c, lat_rad),
-            })
+        hist_df = _openmeteo_hourly_frame(hist.get("hourly", {}), lat, lon)
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: could not fetch historical weather data from Open-Meteo archive: {exc}")
 
-    hist_df = pd.DataFrame(hist_rows)
     if not hist_df.empty:
         hist_df = hist_df.sort_values("timestamp").drop_duplicates(subset="timestamp").reset_index(drop=True)
 
@@ -1150,7 +1113,7 @@ def fetch_openmeteo_ensemble_forcing(
     params_fc = {
         "latitude": lat,
         "longitude": lon,
-        "hourly": "temperature_2m,precipitation",
+        "hourly": OPENMETEO_HOURLY,
         "models": model,
         "forecast_days": forecast_days,
         "timezone": "UTC",
@@ -1181,17 +1144,7 @@ def fetch_openmeteo_ensemble_forcing(
     forcing_by_member: dict[str, pd.DataFrame] = {}
     for suffix in member_suffixes:
         member_name = "control" if suffix == "" else suffix.lstrip("_")
-        temps = hourly_fc.get(f"temperature_2m{suffix}", [])
-        precips = hourly_fc.get(f"precipitation{suffix}", [])
-        fc_rows = [
-            {
-                "timestamp": ts,
-                "rainfall_mm_h": float(precip) if precip is not None else 0.0,
-                "pet_mm_h": _hargreaves_pet_mm_h(ts, float(temp) if temp is not None else 0.0, lat_rad),
-            }
-            for ts, temp, precip in zip(ts_fc, temps, precips)
-        ]
-        fc_df = pd.DataFrame(fc_rows)
+        fc_df = _openmeteo_hourly_frame(hourly_fc, lat, lon, suffix=suffix)
 
         combined = pd.concat([hist_df, fc_df], ignore_index=True) if not hist_df.empty else fc_df
         combined = combined.sort_values("timestamp").drop_duplicates(subset="timestamp").reset_index(drop=True)

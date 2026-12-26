@@ -28,6 +28,7 @@ CORE_FILES = [
     "spatial_utils.py",
     "spatial_visualise.py",
     "soil_depth.py",
+    "pet.py",
     "weather_grid.py",
     "vegetation_types.json",
     "soil_types_example.json",

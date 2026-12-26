@@ -160,7 +160,6 @@ def run_benchmark(
             cfg=cfg,
             output_dir=output_dir,
             n_workers=n_workers,
-            use_gpu=False,
         )
         wall_time = time.monotonic() - t0
     finally:

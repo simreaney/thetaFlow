@@ -72,16 +72,6 @@ from spatial_utils import (
 )
 
 # ---------------------------------------------------------------------------
-# Optional GPU support via CuPy
-# ---------------------------------------------------------------------------
-try:
-    import cupy as cp  # type: ignore
-    _CUPY_AVAILABLE = True
-except ImportError:
-    _CUPY_AVAILABLE = False
-
-
-# ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
 
@@ -176,7 +166,7 @@ def _run_cell(
     lateral_inflow_m_per_s: float,
     cumulative_infiltration_m_in: float,
     ponded_depth_m: float = 0.0,
-) -> tuple[int, np.ndarray, np.ndarray, float, float, float]:
+) -> tuple[int, np.ndarray, np.ndarray, float, float, float, float, float]:
     """Process one soil column for one forcing timestep.
 
     All arguments are plain Python/numpy objects to be picklable for
@@ -188,7 +178,7 @@ def _run_cell(
     Returns
     -------
     cell_idx, new_theta, new_head, runoff_m_per_s, lateral_out_m_per_s,
-    cumulative_infiltration_m
+    cumulative_infiltration_m, aet_m_per_s, drainage_m_per_s
 
     ``runoff_m_per_s`` (surface water not infiltrated, including the
     returned ponded water and saturation excess) and ``lateral_out_m_per_s``
@@ -216,6 +206,8 @@ def _run_cell(
     n_iter = 0
     runoff_m = 0.0
     lateral_out_m = 0.0
+    aet_m = 0.0
+    drainage_m = 0.0
 
     while remaining_s > 1.0e-9:
         n_iter += 1
@@ -242,13 +234,16 @@ def _run_cell(
         )
         runoff_m += diag["runoff_flux_m_per_s"] * dt_s
         lateral_out_m += diag["lateral_throughflow_flux_m_per_s"] * dt_s
+        aet_m += diag["aet_flux_m_per_s"] * dt_s
+        drainage_m += diag["bottom_downward_flux_m_per_s"] * dt_s
         remaining_s -= dt_s
 
     elapsed_s = max(duration_s - remaining_s, 1.0e-9)
     runoff = runoff_m / elapsed_s
     lateral_out = lateral_out_m / elapsed_s
 
-    return cell_idx, state.theta, state.head_m, runoff, lateral_out, cumulative_infiltration_m
+    return (cell_idx, state.theta, state.head_m, runoff, lateral_out, cumulative_infiltration_m,
+            aet_m / elapsed_s, drainage_m / elapsed_s)
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +300,7 @@ def run_spatial_simulation(
     output_dir : directory for outputs
     n_workers : number of ProcessPoolExecutor workers; ``<= 1`` runs every
         cell in the calling process (required inside QGIS)
-    use_gpu : attempt to use CuPy GPU arrays (falls back to CPU)
+    use_gpu : no longer supported; ``True`` raises ``ValueError``
     soil_list_override : optional per-cell soil properties (row-major, one
         entry per cell).  Fields may be per-layer arrays for soil properties
         that vary with depth.  Replaces the soil map / default loam.
@@ -341,13 +336,11 @@ def run_spatial_simulation(
     ``diagnostics`` (DataFrame), ``timestamps`` (list),
     ``depth_m`` (nz,), ``n_steps`` and ``cancelled``.
     """
-    if use_gpu and not _CUPY_AVAILABLE:
-        print("Warning: --gpu specified but CuPy not found. Falling back to CPU.")
-        use_gpu = False
-    elif use_gpu:
-        print("Warning: --gpu is enabled. This path uses a single representative soil "
-              "and ignores per-cell vegetation, which materially changes model "
-              "semantics compared to the CPU path.")
+    if use_gpu:
+        raise ValueError(
+            "The GPU path has been removed: it used one soil for every cell, ignored "
+            "vegetation and gave different results from the CPU model."
+        )
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -412,15 +405,6 @@ def run_spatial_simulation(
     fallback_soil = next((sp for sp in soil_list if sp is not None), None)
     if fallback_soil is None:
         raise ValueError("No valid soil properties for any cell.")
-
-    depth_varying = any(
-        np.ndim(getattr(sp, name)) > 0
-        for sp in soil_list if sp is not None
-        for name in ("theta_r", "theta_s", "alpha_per_m", "n", "ks_m_per_s", "pore_connectivity")
-    )
-    if use_gpu and depth_varying:
-        print("Warning: GPU path does not support depth-varying soil properties. Using CPU.")
-        use_gpu = False
 
     # -----------------------------------------------------------------------
     # Load vegetation per cell
@@ -612,7 +596,7 @@ def run_spatial_simulation(
     with ExitStack() as stack:
         pool = (
             stack.enter_context(ProcessPoolExecutor(max_workers=n_workers))
-            if n_workers > 1 and not use_gpu else None
+            if n_workers > 1 else None
         )
         for dt_s, rain_grid, pet_grid, timestamp in _forcing_steps():
             step_start = time.monotonic()
@@ -622,6 +606,7 @@ def run_spatial_simulation(
             # open-water rate PET first; only the remaining PET is passed on
             # to soil evaporation / transpiration.
             pet_flux_grid = np.maximum(pet_grid, 0.0) / 1000.0 / 3600.0
+            surface_storage_before = float(flow_depth[active_mask].mean())
             pond_evap_m = np.minimum(flow_depth, pet_flux_grid * dt_s)
             pond_evap_m[~active_mask] = 0.0
             flow_depth = flow_depth - pond_evap_m
@@ -630,53 +615,50 @@ def run_spatial_simulation(
             # --- 1. Subsurface lateral throughflow redistribution from previous step ---
             subsurface_inflow = fd8_route_flux(lateral_out_grid, fd8_weights)
 
-            # --- 2. Run soil columns (in-process, parallel or GPU) ---
+            # --- 2. Run soil columns (in-process or parallel) ---
             runoff_grid = np.zeros((nrows, ncols))
             new_lateral_out_grid = np.zeros((nrows, ncols))
+            aet_grid = np.zeros((nrows, ncols))
+            drainage_grid = np.zeros((nrows, ncols))
+            soil_storage_before = theta_grid[active_flat].sum() * col.dz_m / n_active
+            step_rain_mm_h = float(rain_grid[active_mask].mean())
 
-            if use_gpu and _CUPY_AVAILABLE:
-                # GPU path: vectorised across cells using CuPy
-                # Ponded surface water is offered for infiltration with rain
-                _run_cells_gpu(
-                    theta_grid, head_grid, soil_list, sim_configs, veg_list,
-                    rain_grid + flow_depth / dt_s * 1000.0 * 3600.0, pet_grid, subsurface_inflow,
-                    dt_s, col, runoff_grid, new_lateral_out_grid,
+            def _cell_args(idx: int) -> tuple:
+                r, c = divmod(idx, ncols)
+                return (
+                    idx,
+                    theta_grid[idx].copy(),
+                    head_grid[idx].copy(),
+                    _soil_tuple(soil_list[idx] or fallback_soil),
+                    _sim_dict(sim_configs[idx]),
+                    col.nz,
+                    col.dz_m,
+                    float(rain_grid[r, c]),
+                    float(pet_grid[r, c]),
+                    dt_s,
+                    _veg_dict(veg_list[idx]),
+                    float(subsurface_inflow[r, c]),
+                    float(cum_infilt_grid[idx]),
+                    float(flow_depth[r, c]),
                 )
+
+            if pool is None:
+                results = (_run_cell(*_cell_args(idx)) for idx in active_idx)
             else:
-                def _cell_args(idx: int) -> tuple:
-                    r, c = divmod(idx, ncols)
-                    return (
-                        idx,
-                        theta_grid[idx].copy(),
-                        head_grid[idx].copy(),
-                        _soil_tuple(soil_list[idx] or fallback_soil),
-                        _sim_dict(sim_configs[idx]),
-                        col.nz,
-                        col.dz_m,
-                        float(rain_grid[r, c]),
-                        float(pet_grid[r, c]),
-                        dt_s,
-                        _veg_dict(veg_list[idx]),
-                        float(subsurface_inflow[r, c]),
-                        float(cum_infilt_grid[idx]),
-                        float(flow_depth[r, c]),
-                    )
+                futures = [pool.submit(_run_cell, *_cell_args(idx)) for idx in active_idx]
+                results = (future.result() for future in as_completed(futures))
 
-                if pool is None:
-                    results = (_run_cell(*_cell_args(idx)) for idx in active_idx)
-                else:
-                    futures = [pool.submit(_run_cell, *_cell_args(idx)) for idx in active_idx]
-                    results = (future.result() for future in as_completed(futures))
-
-                for result in results:
-                    (idx, new_theta, new_head, runoff,
-                     lat_out, new_cum_inf) = result
-                    r, c = divmod(idx, ncols)
-                    theta_grid[idx] = new_theta
-                    head_grid[idx] = new_head
-                    runoff_grid[r, c] = runoff
-                    new_lateral_out_grid[r, c] = lat_out
-                    cum_infilt_grid[idx] = new_cum_inf
+            for result in results:
+                (idx, new_theta, new_head, runoff,
+                 lat_out, new_cum_inf, aet, drainage) = result
+                r, c = divmod(idx, ncols)
+                theta_grid[idx] = new_theta
+                head_grid[idx] = new_head
+                runoff_grid[r, c] = runoff
+                new_lateral_out_grid[r, c] = lat_out
+                cum_infilt_grid[idx] = new_cum_inf
+                aet_grid[r, c] = aet
+                drainage_grid[r, c] = drainage
 
             runoff_grid[~active_mask] = 0.0
             new_lateral_out_grid[~active_mask] = 0.0
@@ -708,6 +690,25 @@ def run_spatial_simulation(
             # --- 4. Record diagnostics ---
             theta_mean_grid = theta_grid.mean(axis=1).reshape(nrows, ncols)
             t_elapsed += dt_s
+            # Domain-mean water balance for the step (mm).  Lateral outflow is
+            # passed on at the next step, so out minus in is the net exchange.
+            soil_storage = theta_grid[active_flat].sum() * col.dz_m / n_active
+            balance = {
+                "rainfall_mm": step_rain_mm_h * dt_s / 3600.0,
+                "soil_et_mm": float(aet_grid[active_mask].mean()) * dt_s * 1000.0,
+                "drainage_mm": float(drainage_grid[active_mask].mean()) * dt_s * 1000.0,
+                "net_lateral_out_mm": float(
+                    (lateral_out_grid - subsurface_inflow)[active_mask].mean()) * dt_s * 1000.0,
+                "soil_storage_change_mm": (soil_storage - soil_storage_before) * 1000.0,
+                "surface_storage_change_mm": (
+                    float(flow_depth[active_mask].mean()) - surface_storage_before) * 1000.0,
+            }
+            balance["balance_error_mm"] = (
+                balance["rainfall_mm"] - balance["soil_et_mm"]
+                - float(pond_evap_m[active_mask].mean()) * 1000.0 - outflow_m / n_active * 1000.0
+                - balance["drainage_mm"] - balance["net_lateral_out_mm"]
+                - balance["soil_storage_change_mm"] - balance["surface_storage_change_mm"]
+            )
             diag_rows.append(
                 {
                     "step": step,
@@ -722,6 +723,7 @@ def run_spatial_simulation(
                     "surface_outflow_mm": outflow_m / n_active * 1000.0,
                     "runon_infiltration_mm": float(runon_infiltrated_m[active_mask].mean()) * 1000.0,
                     "pond_evaporation_mm": float(pond_evap_m[active_mask].mean()) * 1000.0,
+                    **balance,
                 }
             )
             theta_mean_steps.append(theta_mean_grid.astype(np.float32))
@@ -803,134 +805,6 @@ def run_spatial_simulation(
 
 
 # ---------------------------------------------------------------------------
-# Optional GPU path (CuPy vectorised over cells)
-# ---------------------------------------------------------------------------
-
-def _run_cells_gpu(
-    theta_grid: np.ndarray,
-    head_grid: np.ndarray,
-    soil_list,
-    sim_configs,
-    veg_list,
-    rain_grid: np.ndarray,
-    pet_grid: np.ndarray,
-    subsurface_inflow: np.ndarray,
-    dt_s: float,
-    col: ColumnConfig,
-    runoff_grid: np.ndarray,
-    lateral_out_grid: np.ndarray,
-) -> None:
-    """GPU (CuPy) implementation: run all cell soil columns in a single
-    vectorised pass.
-
-    This function updates *runoff_grid* and *lateral_out_grid* in-place and
-    writes updated theta/head back to *theta_grid* / *head_grid*.
-
-    Cautions:
-    - This is a simplified vectorised approximation that skips adaptive
-      sub-stepping for performance; it uses a number of sub-steps based on
-      the maximum allowed substep of the first configuration.
-    - The GPU path assumes a single representative soil (`soil0`) and does not
-      incorporate per-cell vegetation, materially changing model semantics
-      compared to the CPU path.
-    """
-    import cupy as cp
-    from simulate_soil_column import (
-        hydraulic_conductivity, theta_from_head as th_from_h, head_from_theta
-    )
-
-    ncells, nz = theta_grid.shape
-    nrows, ncols = rain_grid.shape
-
-    # Transfer to GPU
-    theta_gpu = cp.asarray(theta_grid, dtype=cp.float64)
-    head_gpu = cp.asarray(head_grid, dtype=cp.float64)
-
-    # Use a uniform soil/sim for GPU path (first non-None)
-    soil0 = next(s for s in soil_list if s is not None)
-    sim0 = sim_configs[0]
-    _, depth_m = build_column_geometry(col.nz, col.dz_m)
-    dz_m = col.dz_m
-
-    rain_flat = cp.asarray(rain_grid.ravel() / 1000.0 / 3600.0, dtype=cp.float64)
-    pet_flat = cp.asarray(pet_grid.ravel() / 1000.0 / 3600.0, dtype=cp.float64)
-    lat_in = cp.asarray(subsurface_inflow.ravel(), dtype=cp.float64)
-
-    # Effective rain including lateral inflow
-    eff_rain = rain_flat + lat_in
-
-    n_sub = max(1, int(dt_s / sim0.max_substep_seconds))
-    sub_dt = dt_s / n_sub
-
-    for _ in range(n_sub):
-        # Vectorised Richards update across all cells
-        # Conductivity: shape (ncells, nz)
-        se_gpu = _gpu_effective_saturation(head_gpu, soil0)
-        k_gpu = _gpu_hydraulic_conductivity(se_gpu, soil0)
-
-        # Fluxes: shape (ncells, nz+1)
-        q = cp.zeros((ncells, nz + 1), dtype=cp.float64)
-        # Surface flux (infiltration)
-        theta_s_eff = soil0.theta_s
-        theta_deficit = cp.maximum(theta_s_eff - theta_gpu[:, 0], 1.0e-6)
-        infilt_cap = soil0.ks_m_per_s * (
-            1.0 + sim0.green_ampt_wetting_front_suction_m * theta_deficit / 1.0e-6
-        )
-        infilt_cap = cp.maximum(infilt_cap, soil0.ks_m_per_s)
-        infilt = cp.minimum(eff_rain, infilt_cap)
-        runoff_gpu = cp.maximum(eff_rain - infilt, 0.0)
-        q[:, 0] = -infilt
-
-        for j in range(1, nz):
-            k_int = 0.5 * (k_gpu[:, j - 1] + k_gpu[:, j])
-            dh_dz = (head_gpu[:, j - 1] - head_gpu[:, j]) / dz_m
-            q[:, j] = -k_int * (dh_dz + 1.0)
-
-        q[:, nz] = -k_gpu[:, -1]
-        dtheta_rate = (q[:, 1:] - q[:, :-1]) / dz_m
-
-        # Lateral sink
-        slope_rad_gpu = cp.asarray(
-            [np.deg2rad(sc.slope_angle_deg) for sc in sim_configs], dtype=cp.float64
-        )[:, cp.newaxis]
-        lat_sink = k_gpu * cp.sin(slope_rad_gpu) / col.dz_m  # simplified
-
-        theta_gpu = theta_gpu + sub_dt * (dtheta_rate - lat_sink)
-        theta_gpu = cp.clip(theta_gpu, soil0.theta_r + 1.0e-8, soil0.theta_s - 1.0e-8)
-        head_gpu = _gpu_head_from_theta(theta_gpu, soil0)
-
-        lat_out_gpu = lat_sink.sum(axis=1) * dz_m
-
-    # Transfer back
-    theta_grid[:] = cp.asnumpy(theta_gpu)
-    head_grid[:] = cp.asnumpy(head_gpu)
-    runoff_grid[:] = cp.asnumpy(runoff_gpu).reshape(nrows, ncols)
-    lateral_out_grid[:] = cp.asnumpy(lat_out_gpu).reshape(nrows, ncols)
-
-
-def _gpu_effective_saturation(head_gpu, soil: SoilProperties):
-    import cupy as cp
-    suction = cp.maximum(-head_gpu, 0.0)
-    se_unsat = (1.0 + (soil.alpha_per_m * suction) ** soil.n) ** (-soil.m)
-    return cp.where(head_gpu >= 0.0, 1.0, se_unsat)
-
-
-def _gpu_hydraulic_conductivity(se_gpu, soil: SoilProperties):
-    import cupy as cp
-    se = cp.clip(se_gpu, 1.0e-9, 1.0)
-    term = 1.0 - (1.0 - se ** (1.0 / soil.m)) ** soil.m
-    return soil.ks_m_per_s * se ** soil.pore_connectivity * term ** 2
-
-
-def _gpu_head_from_theta(theta_gpu, soil: SoilProperties):
-    import cupy as cp
-    theta = cp.clip(theta_gpu, soil.theta_r + 1.0e-12, soil.theta_s - 1.0e-12)
-    se = (theta - soil.theta_r) / (soil.theta_s - soil.theta_r)
-    suction = ((se ** (-1.0 / soil.m) - 1.0) ** (1.0 / soil.n)) / soil.alpha_per_m
-    return cp.where(se >= 0.999999, 0.0, -suction)
-
-
-# ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
 
@@ -986,7 +860,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--workers", type=int, default=max(1, os.cpu_count() or 1),
                    help="Number of CPU worker processes.")
-    p.add_argument("--gpu", action="store_true", help="Enable CuPy GPU acceleration.")
     p.add_argument(
         "--synthetic", action="store_true",
         help="Run a synthetic test case (no real DEM/inputs required).",
@@ -1053,7 +926,6 @@ def main(argv: Optional[list[str]] = None) -> None:
             cfg=cfg,
             output_dir=args.output_dir,
             n_workers=args.workers,
-            use_gpu=args.gpu,
         )
         return
 
@@ -1133,7 +1005,6 @@ def main(argv: Optional[list[str]] = None) -> None:
         cfg=cfg,
         output_dir=args.output_dir,
         n_workers=args.workers,
-        use_gpu=args.gpu,
         default_vegetation=args.vegetation,
         active_mask=active_mask,
     )

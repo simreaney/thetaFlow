@@ -73,7 +73,7 @@ def test_depth_varying_column_is_finite_and_conserves_bounds():
         1e-5 * np.exp(-depth / 0.3),         # Ks decaying with depth
         np.full(NZ, 0.5),
     )
-    _, theta, head, runoff, lat_out, _ = _cell(soil, rain=30.0)
+    _, theta, head, runoff, lat_out, *_ = _cell(soil, rain=30.0)
     assert np.all(np.isfinite(theta)) and np.all(np.isfinite(head))
     assert np.all(theta <= soil[1]) and np.all(theta >= soil[0])
     assert runoff >= 0.0 and lat_out >= 0.0
