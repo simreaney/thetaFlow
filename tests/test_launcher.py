@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 import pytest
 
 import simulate_soil_column
@@ -93,3 +94,28 @@ def test_spatial_cli_runs_on_geotiff(tmp_path):
         "--config", str(tmp_path / "missing.json"), "--output-dir", str(out),
     ])
     assert (out / "spatial_diagnostics.csv").exists()
+
+
+def test_catchment_cli_with_outlet_and_gauge(tmp_path):
+    """--outlet finds the catchment, turns the stream on and reports discharge."""
+
+    r, c = np.mgrid[0:16, 0:13]
+    dem = (100.0 + np.abs(c - 6) * 3.0 + (15 - r) * 1.0).astype("float32")
+    dem_file = tmp_path / "dem.tif"
+    with rasterio.open(dem_file, "w", driver="GTiff", height=16, width=13, count=1, dtype="float32",
+                       crs="EPSG:27700", transform=from_origin(350000, 520000, 50, 50)) as dst:
+        dst.write(dem, 1)
+    forcing = tmp_path / "f.csv"
+    pd.DataFrame({"timestamp": pd.date_range("2024-01-01", periods=6, freq="h"),
+                  "rainfall_mm_h": [5.0, 40.0, 40.0, 0.0, 0.0, 0.0], "pet_mm_h": 0.1}).to_csv(forcing, index=False)
+    config = tmp_path / "c.json"
+    config.write_text('{"cell_size_m": 50, "column": {"nz": 10, "dz_m": 0.1}, '
+                      '"channel": {"threshold_km2": 0.03}, "output": {"save_npy_arrays": false}}')
+    out = tmp_path / "out"
+    x, y = 350000 + 6.5 * 50, 520000 - 14.5 * 50
+    simulate_spatial.main([
+        "--dem", str(dem_file), "--forcing", str(forcing), "--config", str(config), "--output-dir", str(out),
+        "--workers", "1", "--outlet", str(x), str(y), "--gauge", "up", str(x), str(y + 300)])
+    d = pd.read_csv(out / "spatial_diagnostics.csv")
+    assert d["discharge_outlet_m3_s"].max() > d["discharge_up_m3_s"].max() > 0.0
+    np.testing.assert_allclose(d["balance_error_mm"], 0.0, atol=1e-4)

@@ -82,7 +82,7 @@ def run_benchmark(
         Number of forcing timesteps to run.  Defaults to the full
         12-step benchmark series.
     n_workers:
-        CPU worker processes passed to :func:`run_spatial_simulation`.
+        Threads passed to :func:`run_spatial_simulation`.
     output_dir:
         Output directory for simulation artefacts.  Defaults to a
         temporary directory that is cleaned up after the run.
@@ -136,8 +136,8 @@ def run_benchmark(
 
     # --- Run ---
     # Suppress simulation output unless verbose is requested.  We redirect
-    # at the OS file-descriptor level so that both main-process prints and any
-    # output written directly to fd 1 by worker subprocesses are silenced.
+    # at the OS file-descriptor level so that both Python prints and any
+    # output written directly to fd 1 are silenced.
     _devnull = None
     _saved_fd = None
     try:
@@ -220,7 +220,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--workers", type=int, default=1,
-        help="Number of CPU worker processes.",
+        help="Number of threads.",
     )
     p.add_argument(
         "--verbose", action="store_true",

@@ -4,7 +4,6 @@ import io
 import json
 import os
 import re
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -596,17 +595,20 @@ class ThetaFlowInputsMixin:
 
 
 def worker_count(requested: int, feedback) -> int:
-    """Multiprocessing inside QGIS only works where child processes fork."""
-    if requested > 1 and not sys.platform.startswith("linux"):
+    """Threads for the soil columns; they need Numba."""
+    from richards import NUMBA_AVAILABLE
+
+    if not NUMBA_AVAILABLE:
         feedback.pushWarning(
-            "Parallel workers are only supported on Linux inside QGIS; running in a single process.")
+            "Numba is not installed in QGIS's Python, so the run will be slow and use one thread. "
+            "See the ThetaFlow plugin README for how to install it.")
         return 1
     return max(1, requested)
 
 
 def add_worker_parameters(alg):
     alg.addParameter(_advanced(QgsProcessingParameterNumber(
-        "WORKERS", "Worker processes (Linux only; 1 = run inside QGIS)",
+        "WORKERS", "Threads for the soil columns (needs Numba)",
         QgsProcessingParameterNumber.Integer, defaultValue=1, minValue=1, maxValue=256)))
     alg.addParameter(_advanced(QgsProcessingParameterBoolean(
         "ANIMATIONS", "Also save per-step arrays and render MP4 animations (needs ffmpeg)",

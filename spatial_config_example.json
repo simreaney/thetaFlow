@@ -1,39 +1,44 @@
 {
   "_comment": "Example spatial configuration for simulate_spatial.py.",
-
   "cell_size_m": 50.0,
-
   "column": {
     "nz": 50,
     "dz_m": 0.02
   },
-
   "simulation": {
     "initial_head_m": -1.0,
     "default_dt_hours": 1.0,
-    "max_substep_seconds": 60.0,
-    "min_theta_buffer": 0.002,
-    "max_dtheta_per_substep": 0.002,
-    "min_substep_seconds": 1.0,
-    "green_ampt_wetting_front_suction_m": 0.11,
-    "hillslope_flow_path_m": 50.0,
+    "max_substep_seconds": 900.0,
+    "max_dtheta_per_substep": 0.01,
     "latitude": 51.5,
-    "longitude": -0.1
+    "longitude": -0.1,
+    "lower_boundary": "limited_drainage",
+    "base_conductivity_m_per_s": 1e-08
   },
-
+  "lateral_ks_multiplier": 1.0,
+  "groundwater": {
+    "_comment": "Linear store fed by drainage through the column base.",
+    "enabled": false,
+    "residence_days": 60.0,
+    "initial_storage_mm": 0.0
+  },
+  "channel": {
+    "_comment": "Stream network. Turned on automatically by --outlet.",
+    "enabled": false,
+    "threshold_km2": 0.25,
+    "manning_n": 0.05,
+    "bed_depth_m": 1.0
+  },
   "fd8_exponent": 1.1,
-
   "depression_storage_m": 0.005,
   "depression_storage_overrides": {
     "_comment": "Optional per-vegetation-name microtopographic depression storage (m). Surface water must exceed this depth before it can run off a cell. Defaults come from vegetation_types.json; depression_storage_m above is used for types without a value."
   },
-
   "darcy_weisbach_f_overrides": {
     "_comment": "Optional per-vegetation-name friction factor overrides. Keys must match vegetation_types.json 'name' fields.",
     "urban": 0.08,
     "bare_soil": 0.25
   },
-
   "output": {
     "save_npy_arrays": true,
     "snapshot_interval_steps": 1,

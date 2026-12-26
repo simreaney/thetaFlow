@@ -2,8 +2,8 @@
 
 A QGIS Processing provider that runs the thetaFlow 2-D model
 (`simulate_spatial.py`) on a DEM. Each DEM cell is a 1-D Richards-equation soil
-column. Subsurface throughflow and Darcy–Weisbach overland flow are routed
-between cells with FD8.
+column. Cells exchange water by Darcy–Weisbach overland flow (FD8 directions) and by
+lateral flow along the water table.
 
 After installation the **ThetaFlow** group in the Processing Toolbox contains
 three algorithms:
@@ -29,6 +29,10 @@ select `dist/thetaflow_qgis.zip`. The plugin needs QGIS 3.22 or newer
 (including QGIS 4.x, Qt6/PyQt6), plus `numpy`, `pandas` and `requests`. The
 standard QGIS installers include all three. If a Linux distribution package
 lacks pandas, install `python3-pandas`.
+
+**Install Numba too.** It is not part of the QGIS installers. The plugin works without it,
+but runs many times slower, on one thread. On Windows, open the *OSGeo4W Shell* that came
+with QGIS and run `python -m pip install numba`. On Linux, use the Python that QGIS uses.
 
 **For development**, link the source folder into your QGIS profile instead.
 When it runs from the repository, the plugin uses the model modules in the
@@ -178,7 +182,8 @@ Rainfall and PET are in mm/h. The *Weather source* setting chooses between:
 - **Series typed in the table**: short scenarios entered directly in the dialog.
 - **Open-Meteo at the DEM centroid**: hourly *recent past* (up to 92 days) plus
   *forecast* (up to 16 days) from the Open-Meteo forecast API. No API key is
-  needed. PET is estimated with Hargreaves–Samani from the temperature.
+  needed. PET is Open-Meteo's hourly FAO-56 reference evapotranspiration, with
+  a Hargreaves–Samani estimate from temperature where that is missing.
 - **Open-Meteo on a sampled grid**: an n × n grid of points across the DEM
   extent, fetched in one request. Rainfall and PET are interpolated to each cell
   by inverse-distance weighting, which suits DEMs larger than one weather-model

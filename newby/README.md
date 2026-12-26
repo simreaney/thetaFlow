@@ -1,0 +1,79 @@
+# Newby Beck
+
+Newby Beck is a 13.7 km² grassland catchment in the River Eden Demonstration Test
+Catchments, Cumbria. This folder prepares its data and scores thetaFlow against
+observed flow.
+
+```bash
+pip install -r requirements.txt
+python newby/prepare_newby.py --cell-size 100     # downloads and cleans the data
+python newby/run_newby.py --cell-size 100 --start 2012-10-01 --end 2012-12-31
+```
+
+Results go to `newby/results/`: `flows.csv` (observed and simulated flow at three
+gauges), `report.json` (scores and water balance) and `spatial_diagnostics.csv`.
+Neither the data nor the results are stored in git.
+
+## Data and credit
+
+- **Flow and weather:** Haygarth, P., Reaney, S.M., Quinn, P. et al., *River Eden
+  Demonstration Test Catchment river flow and nutrient time series monitoring dataset*,
+  Zenodo, [10.5281/zenodo.15828175](https://doi.org/10.5281/zenodo.15828175), CC BY 4.0.
+- **Elevation:** Copernicus DEM GLO-30.
+- **Land cover:** ESA WorldCover 2021, CC BY 4.0.
+
+## Using your own rainfall
+
+The record has no rain gauge at Newby. **Dacre Beck's** station, about 18 km west, stands
+in for it. To use a local gauge:
+
+```bash
+python newby/prepare_newby.py --cell-size 100 --rainfall-csv my_gauge.csv
+```
+
+The file needs two columns, `timestamp` and `rainfall_mm`.
+
+## Cleaning applied
+
+- Rain values of 7999 are an undocumented fault code and are removed.
+- Gaps at Dacre are filled from the Pow station, then with zero (105 hours).
+- 135 days of stuck readings at the mitigation gauge are removed.
+
+## First results (not calibrated)
+
+October to December 2012, first 14 days left out of the scores.
+`settings_uncalibrated.json` uses textbook clay loam everywhere.
+
+| Model | Grid | NSE | log NSE | KGE | Volume error | Slow-flow share |
+|---|---|---|---|---|---|---|
+| Observed | | | | | | 0.66 |
+| Before: no route from soil to stream | 300 m | −0.40 | −30.8 | −0.28 | −97 % | – |
+| Now | 300 m | −3.20 | −1.24 | −0.48 | +31 % | 0.31 |
+| Now | 100 m | −2.99 | −0.86 | −0.45 | +31 % | 0.33 |
+
+**The new model's NSE is worse, and should not be read as progress on fit.** The old model
+barely produced any flow, which costs less NSE than flow at the wrong time. What has
+changed is that water now reaches the stream by all three routes, and the balance closes.
+
+The textbook soil sheds too much rain over the surface. Three sensitivity runs at 300 m
+show that the model can behave more like the catchment:
+
+| Change | NSE | log NSE | KGE | Volume error | Slow-flow share |
+|---|---|---|---|---|---|
+| Base 5× more permeable | −0.67 | 0.30 | 0.32 | −10 % | 0.70 |
+| Soil 10× and base 5× more permeable | −0.12 | 0.39 | 0.41 | −13 % | 0.78 |
+| Soil 10× more permeable, lateral multiplier 200 | −0.14 | 0.46 | 0.44 | +28 % | 0.72 |
+
+These were not fitted, and they are not recommended settings. They show which parameters
+matter: soil conductivity, base conductivity and the lateral multiplier. They also show
+that quite different settings give similar scores, so calibration needs uncertainty ranges.
+
+## Known limits
+
+- **Rainfall** 18 km away is the largest uncertainty. Storms often differ.
+- **Evapotranspiration** from the station data is only 340–390 mm a year, which looks low
+  for Cumbria.
+- **Catchment area** depends on where the outlet sits inside the published gauge box,
+  about ±5 %.
+- The control sub-catchment's location is inferred, because its file has no label.
+- The record has **no soil moisture or water table data**, so only flow can be tested.

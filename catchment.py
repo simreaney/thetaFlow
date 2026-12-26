@@ -14,7 +14,7 @@ from typing import Optional
 import numpy as np
 
 import terrain
-from richards import njit, prange, _van_genuchten
+from richards import njit, prange
 
 _G = 9.81
 _DR = np.array([-1, -1, -1, 0, 0, 1, 1, 1])
