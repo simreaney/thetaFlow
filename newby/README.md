@@ -48,21 +48,24 @@ October to December 2012, first 14 days left out of the scores.
 |---|---|---|---|---|---|---|
 | Observed | | | | | | 0.66 |
 | Before: no route from soil to stream | 300 m | −0.40 | −30.8 | −0.28 | −97 % | – |
-| Now | 300 m | −3.20 | −1.24 | −0.48 | +31 % | 0.31 |
-| Now | 100 m | −2.99 | −0.86 | −0.45 | +31 % | 0.33 |
+| Now | 300 m | −3.16 | −1.23 | −0.47 | +29 % | 0.32 |
+| Now | 100 m | −2.92 | −0.82 | −0.43 | +29 % | 0.33 |
 
 **The new model's NSE is worse, and should not be read as progress on fit.** The old model
 barely produced any flow, which costs less NSE than flow at the wrong time. What has
 changed is that water now reaches the stream by all three routes, and the balance closes.
+
+These runs include leaf interception. It changes little here, because the catchment is almost
+all grass.
 
 The textbook soil sheds too much rain over the surface. Three sensitivity runs at 300 m
 show that the model can behave more like the catchment:
 
 | Change | NSE | log NSE | KGE | Volume error | Slow-flow share |
 |---|---|---|---|---|---|
-| Base 5× more permeable | −0.67 | 0.30 | 0.32 | −10 % | 0.70 |
-| Soil 10× and base 5× more permeable | −0.12 | 0.39 | 0.41 | −13 % | 0.78 |
-| Soil 10× more permeable, lateral multiplier 200 | −0.14 | 0.46 | 0.44 | +28 % | 0.72 |
+| Base 5× more permeable | −0.60 | 0.30 | 0.34 | −12 % | 0.70 |
+| Soil 10× and base 5× more permeable | −0.12 | 0.39 | 0.41 | −14 % | 0.79 |
+| Soil 10× more permeable, lateral multiplier 200 | −0.12 | 0.47 | 0.45 | +27 % | 0.72 |
 
 These were not fitted, and they are not recommended settings. They show which parameters
 matter: soil conductivity, base conductivity and the lateral multiplier. They also show

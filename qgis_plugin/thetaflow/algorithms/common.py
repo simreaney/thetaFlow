@@ -127,6 +127,7 @@ class ModelInputs:
     depression_storage_m: Optional[np.ndarray] = None   # user raster (m), NaN = use vegetation
     sealed_fraction: Optional[np.ndarray] = None        # user raster (0-1), NaN = use vegetation
     outlet: Optional[tuple] = None                      # (row, column)
+    drainage_dem: Optional[np.ndarray] = None           # stream directions only
     gauges: Optional[dict] = None                       # {name: (row, column)}
 
 
@@ -377,6 +378,11 @@ class ThetaFlowInputsMixin:
             "STREAM", "Stream channel (switched on by an outlet)", defaultValue=False))
         self.addParameter(QgsProcessingParameterPoint(
             "OUTLET", "Catchment outlet: simulate only the area draining to this point", optional=True))
+        self.addParameter(QgsProcessingParameterBoolean(
+            "DEM_CLIPPED", "The DEM is already cut to the catchment (every cell drains to the outlet)",
+            defaultValue=False))
+        self.addParameter(_advanced(QgsProcessingParameterRasterLayer(
+            "DRAINAGE_DEM", "DEM for stream directions, e.g. with streams burned in", optional=True)))
         self.addParameter(QgsProcessingParameterFeatureSource(
             "GAUGES", "Flow gauges: points on the stream above the outlet",
             [QgsProcessing.TypeVectorPoint], optional=True))
@@ -410,7 +416,13 @@ class ThetaFlowInputsMixin:
             raise QgsProcessingException("The DEM has no valid cells.")
         dem_filled = fill_nodata_nearest(dem, valid) if not valid.all() else dem
         cfg = self._build_config(parameters, context, spec)
-        outlet, gauges, valid = self._outlet_and_gauges(parameters, context, feedback, spec, dem, valid)
+        drainage = None
+        layer = self.parameterAsRasterLayer(parameters, "DRAINAGE_DEM", context)
+        if layer is not None:
+            drainage = warp_to_grid(layer.source(), spec)
+            drainage = np.where(np.isfinite(drainage), drainage, dem_filled)
+        outlet, gauges, valid = self._outlet_and_gauges(
+            parameters, context, feedback, spec, dem if drainage is None else drainage, valid)
         if outlet is not None:
             cfg.channel.enabled = True
         n_active = int(valid.sum())
@@ -510,7 +522,7 @@ class ThetaFlowInputsMixin:
             code_map=code_map, veg_types=veg_types, default_veg=default_veg,
             centroid_lonlat=(float(lon[0]), float(lat[0])),
             depression_storage_m=depression_storage,
-            sealed_fraction=sealed, outlet=outlet, gauges=gauges,
+            sealed_fraction=sealed, outlet=outlet, gauges=gauges, drainage_dem=drainage,
         )
 
     # ------------------------------------------------------------------
@@ -581,12 +593,13 @@ class ThetaFlowInputsMixin:
         try:
             outlet, gauges, mask = catchment.above_outlet(
                 np.where(valid, dem, np.nan), cell(self.parameterAsPoint(parameters, "OUTLET", context, crs)),
-                gauges)
+                gauges, clipped=self.parameterAsBool(parameters, "DEM_CLIPPED", context))
         except ValueError as exc:
             raise QgsProcessingException(str(exc)) from exc
         feedback.pushInfo(
             f"Catchment above the outlet: {mask.sum() * spec.cell_size**2 / 1e6:.3g} km². "
-            "Check that this is the area you expect.")
+            "If that is not the area you expect, move the outlet or use a finer DEM. If the DEM is "
+            "already cut to the catchment, tick that setting.")
         return outlet, gauges, mask
 
     def _sealed_fraction(self, parameters, context, feedback, spec, valid):

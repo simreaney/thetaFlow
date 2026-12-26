@@ -207,6 +207,11 @@ soils with cracks, pipes or field drains.
   that drains to it, switches the stream on and records discharge. The point moves to the
   largest stream within two cells. The log reports the area, so check it against the area
   you expect.
+- **The DEM is already cut to the catchment**: tick this if you clipped the DEM to the
+  catchment first. Otherwise water leaves over the cut edge, and much of the area can go
+  missing.
+- **DEM for stream directions** (optional, advanced): a second DEM, such as one with streams
+  burned in. It is used only for stream directions and the catchment outline.
 - **Flow gauges**: an optional point layer, with a name field, for other places on the stream.
 - **Smallest upslope area with a stream**: controls how far streams reach uphill. Run
   *Prepare / preview model inputs* to see the network first.

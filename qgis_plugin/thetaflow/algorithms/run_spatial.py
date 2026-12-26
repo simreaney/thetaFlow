@@ -163,6 +163,7 @@ class RunSpatialAlgorithm(ThetaFlowInputsMixin, QgsProcessingAlgorithm):
                     sealed_fraction_grid=inputs.sealed_fraction,
                     outlet=inputs.outlet,
                     gauges=inputs.gauges,
+                    drainage_dem=inputs.drainage_dem,
                     verbose=False,
                     progress_callback=progress,
                     render_animations=animations,

@@ -886,6 +886,12 @@ python simulate_spatial.py --dem dem.tif --forcing forcing.csv \
   --outlet 359500 521300 --gauge upper 358200 521900 --output-dir outputs_2d/
 ```
 
+The run prints the catchment area it found, so check it. Normally water can leave at every
+edge of the data. If the DEM is **already cut to the catchment**, add `--dem-is-catchment`, or
+much of the area may appear to drain away over the cut edge. Coarse cells also blur the
+boundary. `--drainage-dem` takes a second DEM, such as one with streams burned in, that is used
+only for stream directions and the catchment outline.
+
 `--workers` sets the number of threads. The former `--gpu` option was removed: it gave
 different answers from the CPU.
 

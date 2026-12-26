@@ -854,6 +854,15 @@ def _build_parser() -> argparse.ArgumentParser:
              "draining to it and turns the stream channel on.",
     )
     p.add_argument(
+        "--dem-is-catchment", action="store_true",
+        help="The DEM is already cut to the catchment, so every cell drains to --outlet.",
+    )
+    p.add_argument(
+        "--drainage-dem", type=Path,
+        help="DEM used only for stream directions and the catchment outline, e.g. with streams "
+             "burned in.",
+    )
+    p.add_argument(
         "--gauge", nargs=3, action="append", metavar=("NAME", "X", "Y"), default=[],
         help="Record stream discharge at this point too (repeatable; needs --outlet).",
     )
@@ -868,14 +877,15 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _catchment_above(dem, meta, outlet_xy, gauges, parser):
+def _catchment_above(dem, meta, outlet_xy, gauges, parser, clipped):
     """Turn map coordinates into cells and find the catchment above the outlet."""
     def cell(x, y):
         col, row = (int(np.floor(v)) for v in ~meta.transform * (float(x), float(y)))
         return row, col
 
     try:
-        return catchment.above_outlet(dem, cell(*outlet_xy), {n: cell(x, y) for n, x, y in gauges})
+        return catchment.above_outlet(
+            dem, cell(*outlet_xy), {n: cell(x, y) for n, x, y in gauges}, clipped=clipped)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -956,11 +966,17 @@ def main(argv: Optional[list[str]] = None) -> None:
         f"valid cells: {int(active_mask.sum())}"
     )
 
+    drainage: Optional[np.ndarray] = None
+    if args.drainage_dem:
+        drainage = read_raster_float(args.drainage_dem, meta)
+        drainage = np.where(active_mask, np.where(np.isfinite(drainage), drainage, dem), np.nan)
+
     outlet_cell: Optional[tuple[int, int]] = None
     gauge_cells: dict[str, tuple[int, int]] = {}
     if args.outlet is not None:
         outlet_cell, gauge_cells, active_mask = _catchment_above(
-            dem, meta, args.outlet, args.gauge, parser)
+            dem if drainage is None else drainage, meta, args.outlet, args.gauge, parser,
+            args.dem_is_catchment)
         cfg.channel.enabled = True
         print(f"  Catchment above the outlet: {active_mask.sum() * meta.cell_size_m**2 / 1e6:.2f} km2")
     elif args.gauge:
@@ -1033,6 +1049,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         active_mask=active_mask,
         sealed_fraction_grid=sealed,
         outlet=outlet_cell,
+        drainage_dem=None if drainage is None else np.where(np.isfinite(drainage), drainage, dem),
         gauges=gauge_cells,
     )
 

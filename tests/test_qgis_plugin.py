@@ -400,3 +400,18 @@ def test_prepare_previews_the_stream_network(processing, valley, tmp_path):
     res = processing.run("thetaflow:prepare_inputs", {**keep, "OUTPUT_FOLDER": str(tmp_path / "p"), **_column()})
     _, stream = _read(res["STREAM_NETWORK"])
     assert stream[0, 12, 5] == 1
+
+
+def test_drainage_dem_changes_the_catchment(processing, valley, tmp_path):
+    """A ridge across the valley floor cuts it off; the drainage DEM restores it."""
+    good = _read(valley["DEM"])[1][0].astype(float)
+    blocked = good.copy()
+    blocked[6] += 60.0
+    base = {"DEM": _write(tmp_path / "blocked.tif", blocked), "OUTLET": valley["OUTLET"],
+            "STREAM_THRESHOLD": 0.01, **_column()}
+    cells = {}
+    for name, extra in (("without", {}), ("with", {"DRAINAGE_DEM": valley["DEM"]})):
+        res = processing.run("thetaflow:prepare_inputs", {**base, **extra, "OUTPUT_FOLDER": str(tmp_path / name)})
+        cells[name] = int((_read(res["ROOTING_DEPTH"])[1] != -9999.0).sum())
+        assert ("STREAM_NETWORK" in res)
+    assert cells["without"] < 0.75 * cells["with"]

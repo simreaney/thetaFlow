@@ -563,31 +563,42 @@ class Channel:
 
 
 def above_outlet(dem: np.ndarray, outlet: tuple[int, int], gauges: Optional[dict] = None,
-                 snap_cells: int = 2) -> tuple[tuple[int, int], dict, np.ndarray]:
+                 snap_cells: int = 2, clipped: bool = False) -> tuple[tuple[int, int], dict, np.ndarray]:
     """Find the area draining to an outlet.
 
     *outlet* and the *gauges* ``{name: (row, column)}`` are first moved to the
     cell with the largest upslope area within *snap_cells*, so a point clicked
     beside a stream still lands on it.  NaN elevations are outside the area.
+
+    Water normally leaves at every edge of the data.  Set *clipped* for a DEM
+    already cut to the catchment: then everything drains to the outlet, which
+    is moved to the lowest cell within *snap_cells*.
+
     Returns ``(outlet cell, gauge cells, catchment mask)``.
     """
-    down, order = terrain.flow_network(dem)
-    area = terrain.accumulate(down, order, np.where(np.isfinite(dem), 1.0, 0.0))
+    finite = np.isfinite(dem)
 
-    def snap(name, cell):
+    def snap(name, cell, score):
         row, col = cell
         if not (0 <= row < dem.shape[0] and 0 <= col < dem.shape[1]):
             raise ValueError(f"{name} is outside the DEM.")
         r0, c0 = max(row - snap_cells, 0), max(col - snap_cells, 0)
-        window = area[r0:row + snap_cells + 1, c0:col + snap_cells + 1]
+        window = np.where(finite, score, -np.inf)[r0:row + snap_cells + 1, c0:col + snap_cells + 1]
+        if not np.isfinite(window).any():
+            raise ValueError(f"{name} has no elevation data around it.")
         dr, dc = np.unravel_index(int(np.argmax(window)), window.shape)
         return int(r0 + dr), int(c0 + dc)
 
-    outlet = snap("The outlet", outlet)
-    if not np.isfinite(dem[outlet]):
-        raise ValueError("The outlet has no elevation data around it.")
+    if clipped:
+        outlet = snap("The outlet", outlet, -dem)
+        down, order = terrain.flow_network(dem, outlets=[outlet])
+    else:
+        down, order = terrain.flow_network(dem)
+    area = terrain.accumulate(down, order, np.where(finite, 1.0, 0.0))
+    if not clipped:
+        outlet = snap("The outlet", outlet, area)
     mask = terrain.upslope_mask(down, order, outlet, dem.shape)
-    cells = {name: snap(f"Gauge {name}", cell) for name, cell in (gauges or {}).items()}
+    cells = {name: snap(f"Gauge {name}", cell, area) for name, cell in (gauges or {}).items()}
     for name, cell in cells.items():
         if not mask[cell]:
             raise ValueError(f"Gauge {name} is not upstream of the outlet.")

@@ -272,3 +272,21 @@ def test_config_rejects_misspelt_settings(tmp_path):
     f.write_text('{"channel": {"enabled": true, "treshold_km2": 1}}')
     with pytest.raises(ValueError, match="treshold_km2"):
         load_spatial_config(f)
+
+
+def test_outline_of_a_dem_already_cut_to_the_catchment():
+    """The stream runs along the cut edge: water must not leave there."""
+    r, c = np.mgrid[0:12, 0:10]
+    dem = 10.0 + (11 - r) * 0.5 + c * 2.0           # stream in column 0
+    dem[:, 0] -= 1.0
+    whole = np.isfinite(dem)
+    _, _, found = catchment.above_outlet(dem, (11, 0))
+    assert found.sum() < 0.5 * whole.sum()
+    outlet, gauges, found = catchment.above_outlet(dem, (10, 1), {"up": (5, 1)}, clipped=True)
+    assert outlet == (11, 0) and found.all()
+    assert gauges["up"][1] == 0
+    padded = np.pad(dem, 3, constant_values=np.nan)
+    outlet, _, found = catchment.above_outlet(padded, (14, 2), clipped=True)      # clicked just outside
+    assert outlet == (14, 3) and found.sum() == whole.sum()
+    with pytest.raises(ValueError, match="no elevation data"):
+        catchment.above_outlet(padded, (0, 0), snap_cells=1)

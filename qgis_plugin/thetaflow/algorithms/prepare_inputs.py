@@ -156,7 +156,8 @@ class PrepareInputsAlgorithm(ThetaFlowInputsMixin, QgsProcessingAlgorithm):
 
         if inputs.cfg.channel.enabled:
             try:
-                stream = catchment.Channel(inputs.dem, mask, spec.cell_size, inputs.cfg.channel, inputs.outlet)
+                drainage = inputs.dem if inputs.drainage_dem is None else inputs.drainage_dem
+                stream = catchment.Channel(drainage, mask, spec.cell_size, inputs.cfg.channel, inputs.outlet)
             except ValueError as exc:
                 raise QgsProcessingException(str(exc)) from exc
             path = write_geotiff(os.path.join(out_dir, "stream_network.tif"),
