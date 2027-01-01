@@ -9,29 +9,26 @@
 # ThetaFlow: A Richards equation simulator for vadose-zone dynamics.
 
 
-ThetaFlow simulates 1D vertical water movement in a soil column using:
+ThetaFlow simulates water moving through soil, over hillslopes and into streams.
+One tested soil engine (`richards.py`) drives two uses:
 
-- Plain NumPy arrays to hold column state and fields
-- The mixed-form Richards equation (Darcy flux + mass conservation)
-- Van Genuchten-Mualem hydraulic functions
-- A hillslope-angle lateral throughflow term for soil blocks on slopes
-- Time-series forcing from rainfall and PET
+- **Single column** for teaching and process studies: infiltration, water tables,
+  drainage, evaporation and root uptake in a vertical soil profile.
+- **Catchment** for simulation: a grid of the same soil columns, linked by overland
+  flow, lateral flow along the water table, groundwater and a stream channel.
 
-The model is designed as a transparent, configurable research/teaching workflow for
-unsaturated flow in a vertical soil profile.
+Start with [`tutorial.ipynb`](tutorial.ipynb) for the column, and
+[`newby/`](newby/README.md) for a real catchment with observed flow.
 
 ## What the Model Solves
 
-The code solves 1D vertical unsaturated flow by combining:
-
-- Darcy's law for interface water fluxes
-- Water mass conservation in each control volume
-- Nonlinear constitutive relationships for `theta(h)` and `K(h)`
-- Lateral gravity-driven throughflow based on slope angle
+- Darcy's law for the flux between soil layers
+- Conservation of water in every layer, over saturated and unsaturated soil alike
+- Nonlinear relationships for `theta(h)` and `K(h)`
 
 State variables at each soil layer are:
 
-- `h` (pressure head, m)
+- `h` (pressure head, m): negative in unsaturated soil, positive below a water table
 - `theta` (volumetric water content, m3/m3)
 
 ## Model Equations
@@ -47,7 +44,7 @@ $$
 with Darcy flux:
 
 $$
-q = -K(h)\left(\frac{\partial h}{\partial z} + 1\right)
+q = -K(h)\left(\frac{\partial h}{\partial z} - 1\right)
 $$
 
 Variable definitions for this equation pair:
@@ -58,12 +55,13 @@ Variable definitions for this equation pair:
 - $q$: vertical Darcian water flux (m/s), positive downward
 - $h$: pressure head (m)
 - $K(h)$: unsaturated hydraulic conductivity as a function of head (m/s)
+- the $-1$ is gravity: depth is positive downward, so water at uniform head drains at $q = K$
 - $\partial/\partial t$: partial derivative with respect to time
 - $\partial/\partial z$: partial derivative with respect to depth
 
 Line graph: Darcy flux response ($q$ vs hydraulic gradient for several $K$ values)
 
-![Darcy flux response](outputs/equation_graphs/darcy_flux_response.png)
+![Darcy flux response](assets/equation_graphs/darcy_flux_response.png)
 
 ### 2) van Genuchten water retention curve
 
@@ -99,7 +97,7 @@ Variable definitions for van Genuchten retention:
 
 Line graph: requested view with $S_e$ on y-axis and $\theta$ on x-axis
 
-![van Genuchten Se versus theta](outputs/equation_graphs/van_genuchten_se_vs_theta.png)
+![van Genuchten Se versus theta](assets/equation_graphs/van_genuchten_retention.png)
 
 For saturated/ponded conditions (`h >= 0`), the implementation caps to $S_e = 1$ and
 $\theta = \theta_s$ (subject to numerical clipping near exact bounds).
@@ -120,9 +118,12 @@ Variable definitions for conductivity equation:
 
 Line graph: conductivity response ($K$ on y-axis, $S_e$ on x-axis)
 
-![Mualem van Genuchten conductivity versus Se](outputs/equation_graphs/mualem_conductivity_vs_se.png)
+![Mualem van Genuchten conductivity versus Se](assets/equation_graphs/mualem_conductivity.png)
 
-### 4) Hillslope lateral throughflow (new)
+### 4) Hillslope lateral throughflow (single column)
+
+This simple term is for the 1-D column only. The catchment model uses the
+water-table slope instead ([see below](#lateral-flow-along-the-water-table)).
 
 For a soil block on slope angle $\beta$, the model computes layer-wise lateral
 throughflow as:
@@ -153,108 +154,150 @@ $$
 
 Line graph: impact of slope angle on lateral throughflow
 
-![Impact of slope on lateral throughflow](outputs/equation_graphs/slope_impact_on_lateral_flow.png)
+![Impact of slope on lateral throughflow](assets/equation_graphs/slope_lateral_flow.png)
 
 ## Numerical Implementation
 
-The script uses an explicit finite-volume style update over layer thickness `dz`.
-With hillslope lateral throughflow, the layer update is:
+`richards.py` solves the mixed form with the method of Celia et al. (1990), using
+Newton iteration:
 
 $$
-\theta_i^{t+\Delta t} = \theta_i^t + \Delta t\left[
-\frac{q_{i-1/2} - q_{i+1/2}}{\Delta z} - \frac{q_{lat,i}}{L}
-\right]
+\frac{\theta_i^{new} - \theta_i^{old}}{\Delta t} + S_s\frac{h_i^{+,new} - h_i^{+,old}}{\Delta t}
+= \frac{q_{i-1/2} - q_{i+1/2}}{\Delta z} - \frac{K_i\sin\beta}{L} - U_i
 $$
 
-Interface fluxes are computed from averaged conductivity and local head gradient.
+- All fluxes are taken at the **end** of the sub-step (implicit), so the solver stays
+  stable where an explicit one needs very small steps.
+- $S_s$ is specific storage (`specific_storage_per_m`) and acts only on positive
+  pressure $h^+ = \max(h, 0)$. It lets saturated soil carry pressure.
+- $U_i$ is root uptake, taken from the state at the start of the sub-step.
+- Conductivity between layers is the arithmetic mean.
+- Within 1 cm of saturation, $K$ follows a straight line. The Mualem curve has an
+  infinite slope there for fine soils (compare Vogel et al. 2001).
 
-To improve stability, each forcing interval is split into adaptive sub-steps bounded by:
+Each forcing step is split into adaptive sub-steps. Their length is set by the moisture
+change (`max_dtheta_per_substep`), by how fast the iteration converges, and by
+`max_substep_seconds`.
 
-- `max_substep_seconds` (upper cap)
-- `min_substep_seconds` (lower cap)
-- `max_dtheta_per_substep` (target maximum moisture change per layer per sub-step)
+The compiled version needs [Numba](https://numba.pydata.org). Without it the same code
+runs as plain Python, with the same results but far more slowly.
 
-After each moisture update, `theta` is converted back to `h` via the inverse
-van Genuchten relation.
+### How it is checked
+
+`tests/` compares the engine with:
+
+- the exact hydrostatic profile above and below a water table;
+- the steady infiltration profile above a water table;
+- an independent solver (SciPy BDF) for rain into dry, layered soil;
+- the Dupuit–Forchheimer water table between two streams;
+- Darcy flow between two cells, normal depth in the channel, and the exact
+  groundwater recession;
+- the full water balance, in every configuration.
+
+It has **not** been compared with HYDRUS-1D.
 
 ## Boundary Conditions and Forcing
 
 ### Upper boundary
 
-At the surface:
+The atmosphere asks for a flux: rain, plus any standing water, minus evaporation.
+The soil can limit it both ways.
 
 $$
-q_{top} = I - ET_a
+q_{top} = \min\left(P + \frac{d}{\Delta t} - E,\;
+\bar K_s\left[\frac{d - h_1}{\Delta z/2} + 1\right]\right)
 $$
 
-Variable definitions for surface flux equation:
+- $P$: rainfall, $E$: evaporation demand on the soil surface, $d$: depth of standing water
+- $h_1$: pressure head in the top layer
+- $\bar K_s$: mean of $K_s$ and the top layer's conductivity
 
-- $q_{top}$: net downward surface flux into the soil (m/s)
-- $I$: actual infiltration flux into soil (m/s)
-- $ET_a$: actual evapotranspiration flux at the surface (m/s)
+What this means in practice:
 
-Line graph: surface net flux response ($q_{top}$ on y-axis, $I$ on x-axis)
+- **Infiltration excess**: rain falls faster than the soil can take it.
+- **Saturation excess**: the profile fills from below, so the limit drops to what drains.
+- **Seepage**: with the water table above the surface the limit is negative, and water
+  comes out.
+- **Dry soil**: evaporation is limited by the flux the soil can deliver to a surface at
+  $h = -150$ m.
 
-![Surface net flux qtop versus infiltration](outputs/equation_graphs/surface_flux_qtop_vs_I.png)
+There is no separate infiltration equation. Earlier versions used Green–Ampt.
 
-Overland flow is generated when rainfall exceeds infiltration capacity:
+![Infiltration under heavy rain](assets/equation_graphs/infiltration_under_heavy_rain.png)
+
+Water that does not enter the soil stands on the surface up to `max_ponding_m`, then
+runs off.
+
+### Leaves and sealed ground
+
+Before rain reaches the soil, each column is split into three fixed parts
+(`land_surface.py`).
+
+| Part | Share | What happens to rain |
+|---|---|---|
+| **Sealed** (roofs, roads) | `sealed_fraction` | fills a thin film (`sealed_storage_mm`), then runs off |
+| **Under leaves** | open ground × `canopy_cover` | wets the leaves, then drips through |
+| **Bare** | the rest | lands on the soil |
+
+**Wet leaves.** The leaves are a bucket of size $S$ = `interception_capacity_mm`. It fills
+at the rain rate $P$ and dries at the rate $E_w$. What does not fit drips to the ground.
 
 $$
-I = \min(P, I_{cap}), \quad R = P - I
+\frac{dC}{dt} = P - E_w - D, \qquad 0 \le C \le S, \qquad
+E_w = \max\left(PET \times \text{PET scale},\; E_{min}\right)
 $$
 
-Variable definitions for rainfall partitioning equation:
+- $C$ is the water on the leaves and $D$ is drip.
+- $E_{min}$ = `wet_canopy_evaporation_mm_h`. Trees are tall and rough, so they take heat
+  from the wind and dry even in winter, when PET is close to zero. It is 0.15 mm/h for
+  conifers, 0.07 mm/h for broadleaf woodland and 0 for everything else.
+- **Wet leaves do not transpire.** For short vegetation, interception therefore replaces
+  transpiration and adds almost nothing to total evaporation. For woodland it adds a lot.
+- The step is solved exactly, so results do not depend on how a storm is cut into steps.
 
-- $P$: rainfall flux from `rainfall_mm_h`
-- $I_{cap}$: infiltration capacity flux
-- $I$: actual infiltration flux
-- $R$: overland flow (Hortonian excess runoff)
-- $\min(P, I_{cap})$: infiltration is capped by infiltration capacity
+The tree values are **estimates**. They were chosen so that a wet Cumbrian record (1500 mm
+a year) loses 32 % of its rain on conifers and 21 % on broadleaves. Forest Research gives
+25–45 % and 10–25 % for the UK. Use local values if you have them. Leaf fall is not modelled.
 
-Line graph: rainfall partitioning ($I$ and $R$ on y-axis, $P$ on x-axis)
+**Sealed ground.** Water enters and leaves the soil only through the open share, so the
+soil's infiltration limit is multiplied by $1 - $ `sealed_fraction`. In the 2-D model,
+runoff from sealed ground crosses the land surface and can soak in further downhill. A share
+of it, `storm_drain_share`, goes to storm drains instead (see
+[Storm drains](#storm-drains)).
 
-![Rainfall partitioning infiltration and runoff versus rainfall](outputs/equation_graphs/partitioning_infiltration_runoff_vs_P.png)
+`urban` is 80 % sealed and `suburban` 50 %, in line with the CORINE limits: continuous urban
+fabric is over 80 % sealed, discontinuous is 30–80 %. The open part is grass.
 
-In ThetaFlow, infiltration capacity is computed with the Green-Ampt form:
+To switch these off, set `"interception": false` or `"sealed_surfaces": false` under
+`simulation` in the configuration file.
 
-$$
-I_{cap} = K_s\left(1 + \frac{\psi_f\,\Delta\theta}{F}\right)
-$$
+### Root water uptake
 
-Variable definitions for Green-Ampt capacity equation:
+Transpiration demand is shared over the rooting depth. Root density falls linearly to
+zero at `rooting_depth_m`. Each layer meets its share times a stress factor
+(Feddes et al. 1978):
 
-- $I_{cap}$: infiltration capacity (m/s)
-- $K_s$: saturated hydraulic conductivity (m/s)
-- $\psi_f$: wetting-front suction head (`green_ampt_wetting_front_suction_m`, m)
-- $\Delta\theta = \theta_s - \theta_{surface}$: surface moisture deficit (dimensionless)
-- $F$: cumulative infiltration depth since simulation start (m)
+![Feddes stress factor](assets/equation_graphs/feddes_stress.png)
 
-Line graph: Green-Ampt capacity ($I_{cap}$ on y-axis, $F$ on x-axis)
-
-![Green Ampt infiltration capacity versus cumulative infiltration](outputs/equation_graphs/green_ampt_icap_vs_F.png)
-
-Potential ET input (`pet_mm_h`) is converted to flux and constrained so the top layer
-does not drop below approximately `theta_r + min_theta_buffer` during a sub-step.
+`stress_heads_m` holds the four corner heads for each vegetation type: too wet, wet limit,
+dry limit and wilting. `canopy_cover` sets how much of the demand is transpiration; the
+rest is soil evaporation. Uptake lost in a stressed layer is not made up by other layers.
 
 ### Lower boundary
 
-The bottom boundary is free drainage:
+Choose with `simulation.lower_boundary`:
 
-$$
-q_{bottom} = K(h_{bottom})
-$$
+| Value | Meaning | Extra setting |
+|---|---|---|
+| `free_drainage` | water leaves at $q = K(h)$ (deep water table) | – |
+| `no_flow` | sealed base | – |
+| `water_table` | fixed water table | `water_table_depth_m` |
+| `limited_drainage` | free drainage up to a maximum, so water can build up | `base_conductivity_m_per_s` |
 
-Variable definitions for lower boundary equation:
+![Lower boundary](assets/equation_graphs/lower_boundary.png)
 
-- $q_{bottom}$: bottom-boundary drainage flux (m/s)
-- $K(h_{bottom})$: unsaturated hydraulic conductivity evaluated at bottom-node head (m/s)
-- $h_{bottom}$: pressure head at the bottom node (m)
-
-Line graph: lower boundary response ($q_{bottom}$ on y-axis, $h_{bottom}$ on x-axis)
-
-![Lower boundary qbottom versus hbottom](outputs/equation_graphs/lower_boundary_qbottom_vs_hbottom.png)
-
-(downward drainage under unit hydraulic gradient).
+The column default is `free_drainage`. The catchment default is `limited_drainage` at
+$10^{-8}$ m/s (about 0.9 mm/day), because without a slow base no water table can form.
 
 ## Worked Example (One Time Step)
 
@@ -289,64 +332,47 @@ $$
 PET = \frac{0.10}{1000\times3600} \approx 2.78\times10^{-8}\ \text{m/s}
 $$
 
-At this wetness, PET demand is usually fully met at the surface, so:
+### Step 1: Moisture from pressure head
+
+At $h=-1$ m, $(\alpha|h|)^n = 3.6^{1.56} \approx 7.38$, so:
 
 $$
-q_{top} = P - ET_a \approx 1.11\times10^{-6} - 2.78\times10^{-8}
-\approx 1.08\times10^{-6}\ \text{m/s}
+S_e = [1 + 7.38]^{-0.359} \approx 0.466, \qquad
+\theta = 0.065 + 0.466\times(0.41-0.065) \approx 0.226
 $$
 
-### Step 1: Convert pressure head to moisture
-
-At $h=-1$ m:
-
-$$
-S_e = [1 + (\alpha|h|)^n]^{-m} = [1 + 3.6^{1.56}]^{-0.359} \approx 0.66
-$$
-
-$$
-\theta = \theta_r + S_e(\theta_s-\theta_r)
-= 0.065 + 0.66\times(0.41-0.065)
-\approx 0.29
-$$
-
-### Step 2: Compute unsaturated conductivity
+### Step 2: Conductivity
 
 $$
 K = K_s S_e^l\left[1-(1-S_e^{1/m})^m\right]^2
-\approx 1.5\times10^{-5}\times 0.066
-\approx 9.9\times10^{-7}\ \text{m/s}
+\approx 1.5\times10^{-5}\times 0.00136
+\approx 2.0\times10^{-8}\ \text{m/s}
 $$
 
-This is close to the imposed surface inflow, so infiltration can proceed without
-large immediate ponding in this simple case.
+That is 0.07 mm/h, over 50 times less than the rain. Gravity alone cannot carry the rain
+away, so the surface must wet up.
 
-### Step 3: Flux divergence and moisture update
+### Step 3: What the top layer does
 
-For top layer thickness $\Delta z=0.025$ m and a sub-step $\Delta t=60$ s,
-the explicit update is:
-
-$$
-\Delta\theta \approx \frac{\Delta t}{\Delta z}(q_{in} - q_{out})
-$$
-
-Using $q_{in}\approx q_{top}=1.08\times10^{-6}$ m/s and
-$q_{out}\approx K\approx 9.9\times10^{-7}$ m/s:
+The top 1 cm layer gains nearly all of the net rain (3.9 mm/h). In the first minute that is:
 
 $$
-\Delta\theta \approx \frac{60}{0.025}(8.7\times10^{-8})
-\approx 2.1\times10^{-4}
+\Delta\theta \approx \frac{\Delta t}{\Delta z}\,q_{top}
+= \frac{60}{0.01}\times 1.08\times10^{-6} \approx 0.0065
 $$
 
-So the top-layer moisture changes from about $0.2930$ to $0.2932$ in this sub-step,
-then the model repeats over all sub-steps and layers.
+As it wets, two things push water down: $K$ rises steeply (to about 2 mm/h at
+$h=-0.3$ m), and suction in the dry soil below pulls. The implicit solver finds the
+moisture and fluxes that satisfy both at once.
 
-### Interpretation
+### Step 4: Result after one hour
 
-- Rainfall raises near-surface moisture first.
-- Conductivity increases as the soil wets, accelerating downward redistribution.
-- After rainfall ends, PET and gravity drainage reduce near-surface moisture.
-- These dynamics appear clearly in the generated moisture heatmap output.
+| Depth (cm) | 0.5 | 2.5 | 4.5 | 6.5 | 8.5 | 13.5 |
+|---|---|---|---|---|---|---|
+| θ | 0.299 | 0.283 | 0.266 | 0.249 | 0.237 | 0.227 |
+
+- All 4 mm of rain went in. A wetting front has reached about 10 cm.
+- Below it, the soil is still at its starting moisture of 0.226.
 
 ## Inputs
 
@@ -364,13 +390,15 @@ Key fields:
 - `soil.pore_connectivity`: Mualem pore-connectivity parameter (often ~0.5)
 - `column.nz`: number of soil layers (nodes)
 - `column.dz_m`: layer thickness (m)
-- `simulation.initial_head_m`: initial pressure head (m)
+- `simulation.initial_head_m`: initial pressure head (m), or
+- `simulation.initial_water_table_depth_m`: start at rest above and below this water table
 - `simulation.default_dt_hours`: used when forcing does not provide explicit timing
-- `simulation.max_substep_seconds`: explicit integration sub-step limit
-- `simulation.min_substep_seconds`: smallest adaptive sub-step allowed
-- `simulation.max_dtheta_per_substep`: adaptive cap on moisture increment per sub-step
-- `simulation.min_theta_buffer`: moisture buffer above residual for evaporation limiting
-- `simulation.green_ampt_wetting_front_suction_m`: Green-Ampt wetting-front suction head
+- `simulation.lower_boundary`: see [Lower boundary](#lower-boundary)
+- `simulation.max_ponding_m`: water that can stand on the surface before running off
+- `simulation.max_dtheta_per_substep`: moisture change aimed for in a sub-step (default 0.01);
+  lower is slower and more accurate
+- `simulation.max_substep_seconds`, `simulation.min_substep_seconds`: limits on the sub-step
+- `simulation.specific_storage_per_m`: elastic storage of saturated soil (default 1e-4)
 - `simulation.slope_angle_deg`: hillslope angle for lateral throughflow (degrees, default 6)
 - `simulation.hillslope_flow_path_m`: representative lateral flow path length (m)
 
@@ -379,8 +407,11 @@ Recommended checks when supplying parameters:
 - Ensure `theta_r < theta_s`
 - Typical `n > 1`
 - `ks_m_per_s` should be physically consistent with texture/structure
-- `dz_m` and `max_substep_seconds` should be small enough for stable explicit updates
-- If oscillations appear, reduce `max_substep_seconds` and/or `max_dtheta_per_substep`
+- Use thin layers (1–2 cm) near the surface when infiltration excess matters. Thick
+  layers smooth out the wetting front
+
+Older files with `min_theta_buffer` or `green_ampt_wetting_front_suction_m` still load;
+both settings are ignored.
 
 ### 2) Forcing time series (CSV)
 
@@ -486,19 +517,22 @@ python simulate_soil_column.py \
 
 Available vegetation types (see also `vegetation_types.json`):
 
-| Name                | Rooting depth (m) | PET scale | Description                                      |
-|---------------------|:-----------------:|:---------:|--------------------------------------------------|
-| `grass`             | 0.30              | 1.00      | Short managed or natural grass sward             |
-| `broadleaf_woodland`| 1.50              | 1.10      | Deciduous broadleaf trees                        |
-| `coniferous_woodland`| 1.20             | 1.05      | Evergreen coniferous plantation or native forest |
-| `moorland`          | 0.20              | 0.70      | Upland heath and blanket bog                     |
-| `wheat`             | 1.00              | 1.00      | Winter or spring wheat                           |
-| `maize`             | 1.20              | 1.15      | Silage or grain maize                            |
-| `oilseed_rape`      | 0.90              | 1.00      | Winter oilseed rape (canola)                     |
-| `sugar_beet`        | 1.00              | 1.00      | Sugar beet root crop                             |
-| `potato`            | 0.60              | 1.05      | Potato tuber crop                                |
-| `bare_soil`         | 0.00              | 0.30      | No vegetation; surface evaporation only          |
-| `urban`             | 0.10              | 0.20      | Urban mix with mostly impervious surfaces        |
+| Name | Rooting depth (m) | PET scale | Leaves hold (mm) | Sealed | Description |
+|---|:---:|:---:|:---:|:---:|---|
+| `grass` | 0.30 | 1.00 | 0.5 | 0 % | Short managed or natural grass sward |
+| `broadleaf_woodland` | 1.50 | 1.10 | 1 | 0 % | Deciduous broadleaf trees (oak, ash, beech, etc.) |
+| `coniferous_woodland` | 1.20 | 1.05 | 1.2 | 0 % | Evergreen coniferous plantation or native forest |
+| `moorland` | 0.20 | 0.70 | 0.8 | 0 % | Upland heath and blanket bog dominated by heather and sedge |
+| `wheat` | 1.00 | 1.00 | 0.6 | 0 % | Winter or spring wheat cereal crop |
+| `maize` | 1.20 | 1.15 | 0.6 | 0 % | Silage or grain maize |
+| `oilseed_rape` | 0.90 | 1.00 | 0.6 | 0 % | Winter oilseed rape (canola) |
+| `sugar_beet` | 1.00 | 1.00 | 0.6 | 0 % | Sugar beet root crop |
+| `potato` | 0.60 | 1.05 | 0.6 | 0 % | Potato tuber crop |
+| `bare_soil` | 0.00 | 0.30 | 0 | 0 % | No vegetation; evaporation from soil surface only |
+| `urban` | 0.30 | 1.00 | 0.5 | 80 % | Dense built-up area: mostly sealed, the rest is grass |
+| `suburban` | 0.30 | 1.00 | 0.5 | 50 % | Houses with gardens: about half sealed, the rest is grass |
+| `shrubland` | 0.80 | 0.90 | 0.8 | 0 % | Scrub, heath-scrub and transitional woodland-shrub |
+| `open_water` | 0.00 | 1.00 | 0 | 0 % | Lakes, rivers and sea (placeholder: the soil column is not a water body) |
 
 When `--vegetation` is not specified, the model falls back to the original
 surface-layer-only evaporation behaviour.
@@ -564,9 +598,9 @@ python simulate_soil_column.py \
 
 The `--forcing-csv` and `--openmeteo-lat`/`--openmeteo-lon` options are mutually exclusive.
 
-PET is estimated from hourly air temperature using the
-Hargreaves–Samani equation, which requires only temperature and latitude.
-For higher-accuracy PET, supply your own forcing CSV with pre-computed PET values.
+PET is Open-Meteo's own hourly FAO-56 reference evapotranspiration. Where that is
+missing, it is estimated from temperature with the Hargreaves–Samani equation. To use
+station radiation, humidity and wind, see `pet.penman_monteith_hourly`.
 
 ## Outputs
 
@@ -589,16 +623,20 @@ Generated in `outputs/`:
 
 ### `water_balance_diagnostics.csv` columns
 
-- `slope_angle_deg`
-- `rainfall_mm_h`
-- `pet_mm_h`
-- `aet_mm_h` (actual ET achieved under moisture limitation)
-- `infiltration_mm_h` (rainfall that enters the soil column)
-- `runoff_mm_h` (rainfall excess routed to overland flow)
-- `cumulative_infiltration_mm` (Green-Ampt cumulative infiltration depth)
+Rates are **averages over each step**, so rate × `duration_hours` gives the total in mm.
+
+- `duration_hours`, `slope_angle_deg`, `rainfall_mm_h`, `pet_mm_h`
+- `aet_mm_h` (all evaporation), split into `transpiration_mm_h`, `soil_evaporation_mm_h`,
+  `interception_mm_h` (from wet leaves) and `sealed_evaporation_mm_h`
+- `infiltration_mm_h` (water entering the soil; negative when water seeps out)
+- `runoff_mm_h` (water leaving over the surface), of which `sealed_runoff_mm_h` is from
+  sealed ground
+- `cumulative_infiltration_mm`
 - `surface_net_downward_flux_mm_h`
 - `bottom_drainage_mm_h`
-- `lateral_throughflow_mm_h` (profile-integrated lateral throughflow equivalent flux)
+- `lateral_throughflow_mm_h`
+- `ponded_mm`, `leaf_water_mm`, `water_table_depth_m` (empty when the base is unsaturated)
+- `storage_change_mm`, `balance_error_mm` (should be close to zero)
 
 ## Visualization
 
@@ -624,63 +662,37 @@ updates, and reported outputs.
 
 ```mermaid
 flowchart LR
-	A[Rainfall P and PET] --> B[Surface boundary
-q_top = I - ET_a]
-	C[Hydraulic properties
-theta_r, theta_s, alpha, n, l, K_s] --> D[Retention and conductivity
-S_e(h), theta(h), K(h)]
-	J[Slope settings
-beta, L] --> K[Lateral throughflow
-q_lat = K sin(beta)]
-	B --> E[Richards update
-partial theta/partial t = -partial q/partial z]
+	A["Rainfall and PET"] --> LS["Leaves and sealed ground"]
+	LS --> O
+	LS --> B["Surface boundary<br/>rain, ponding, evaporation"]
+	C["Soil properties<br/>theta_r, theta_s, alpha, n, l, K_s"] --> D["theta(h) and K(h)"]
+	V["Vegetation<br/>roots, stress heads"] --> E
+	B --> E["Richards equation<br/>one soil column"]
 	D --> E
-	D --> K
-	K --> E
-	E --> F[Updated states
-theta(z,t), h(z,t)]
-	F --> G[Bottom drainage q_bottom]
-	F --> H[Water balance diagnostics
-infiltration, runoff, AET, lateral]
-	F --> I[Result
-moisture heatmap and profile outputs]
+	L["Lower boundary"] --> E
+	E --> F["theta(z, t), h(z, t)<br/>water table"]
+	E --> H["Water balance<br/>infiltration, runoff, ET, drainage"]
+	F --> M["Lateral flow along the water table"]
+	M --> E
+	H --> O["Overland flow"]
+	H --> G["Groundwater"]
+	M --> S["Stream channel and gauges"]
+	O --> S
+	G --> S
 ```
 
 ## Assumptions and Limitations
 
-- Vertical Richards flow with an added lateral throughflow sink term for hillslopes
-- Homogeneous soil hydraulic properties with depth
-- Explicit time integration (can require small sub-steps for high conductivity / sharp fronts)
-- When a vegetation type is selected, root-water uptake is distributed uniformly over the
-  rooting depth proportional to available water; no stress-factor curve is applied
-- PET from Open-Meteo is estimated by the Hargreaves–Samani method (temperature + latitude
-  only); accuracy is lower than radiation-based methods
-- No hysteresis in the retention curve
-
-## Notes on Physics and Stability
-
-The solver uses:
-
-- Darcy flux in 1D vertical form for each layer interface
-- Continuity equation to update volumetric moisture
-- Van Genuchten retention to map between pressure head and moisture
-- Mualem conductivity model for unsaturated hydraulic conductivity
-
-This is an explicit mixed-form implementation, so stability depends on chosen `max_substep_seconds`, soil conductivity, and layer spacing.
-
-If runs become noisy or unstable, reduce:
-
-- `simulation.max_substep_seconds`
-- `column.dz_m`
-
-and re-test mass-balance diagnostics.
-
-## Suggested Extensions
-
-- Add alternative lower boundary (fixed head / fluctuating water table)
-- Add calibration workflow against observed profile moisture
-- Export additional plots (profile snapshots, cumulative infiltration, cumulative ET)
-- Add radiation-based PET (Penman-Monteith) when solar radiation is available from the API
+- One pore system: no macropores or preferential flow
+- No hysteresis in the retention curve, no frozen soil and no snow
+- Soil properties can vary with depth (X-ray porosity, horizon rasters, regressions), but
+  layers all have the same thickness
+- Root uptake lost in a stressed layer is not made up elsewhere
+- Leaves have the same capacity all year, and stemflow is not separated from drip
+- Storm drains have no size limit and carry water to the stream within the same step
+- Vegetation stress heads for woodland and moorland are generic estimates
+- Lateral flow needs a water table standing on the column base; a water table perched
+  higher up drains vertically only
 
 ---
 
@@ -690,18 +702,27 @@ The optional `simulate_spatial.py` module extends each grid cell to a full 1-D
 Richards-equation soil column and routes water between cells using FD8
 multiple-flow-direction routing and Darcy–Weisbach overland-flow velocity.
 
-### New / modified files
+### Files
 
 | File | Purpose |
 |---|---|
 | `simulate_spatial.py` | Main 2-D simulation driver (CLI entry point) |
-| `spatial_utils.py` | GeoTIFF I/O, FD8 routing, Darcy–Weisbach helpers |
+| `richards.py` | The soil engine, shared with the 1-D column |
+| `catchment.py` | Overland flow, lateral flow, groundwater and stream channel |
+| `land_surface.py` | Leaf interception and sealed ground, shared with the 1-D column |
+| `terrain.py` | Drainage network, upslope area, catchment outline |
+| `pet.py`, `evaluation.py` | Evapotranspiration formulas; scores against observed flow |
+| `newby/` | Newby Beck: data preparation and a scored run |
+| `spatial_utils.py` | GeoTIFF I/O, FD8 weights, friction and depression storage |
 | `spatial_visualise.py` | MP4 animation and PNG snapshot generation |
 | `soil_types_example.json` | Example soil-type definitions (keyed by integer raster code) |
 | `spatial_config_example.json` | Example spatial configuration |
 | `vegetation_types.json` | Updated with `darcy_weisbach_f` per vegetation type |
 
 ### Physics overview
+
+Every cell runs the soil engine described above. Cells are linked by overland flow,
+lateral flow, groundwater and the stream.
 
 #### FD8 multiple-flow routing (Freeman 1991)
 
@@ -711,8 +732,7 @@ $$
 w_i = \frac{\max(\tan\beta_i,\, 0)^p}{\sum_j \max(\tan\beta_j,\, 0)^p}, \quad p = 1.1
 $$
 
-FD8 routing is applied to **both** surface runoff and subsurface lateral
-throughflow.  The per-cell slope angle is derived directly from the DEM.
+FD8 routing is applied to surface water.
 
 #### Darcy–Weisbach overland-flow velocity
 
@@ -756,15 +776,70 @@ config value `depression_storage_m`, can be overridden per vegetation name
 with `depression_storage_overrides`, or replaced by a raster
 (`depression_storage_grid` argument / the QGIS "depression storage" input).
 
+#### Lateral flow along the water table
+
+Water moves between side neighbours down the slope of the **water table**, not of the
+ground:
+
+$$
+Q = T\,\Delta H, \qquad T = m \sum_{\text{saturated layers}} K_s\,\Delta z
+$$
+
+- $\Delta H$: difference in water-table elevation between the two cells
+- $T$: transmissivity of the uphill cell
+- $m$: `lateral_ks_multiplier`, the ratio of lateral to vertical conductivity. Real
+  hillslopes often need values well above 1, because of soil structure, pipes and drains
+
+The step is implicit, and each column's own storage curve sets how far its water table
+moves. Water that no longer fits comes out at the surface as return flow.
+
+Lateral flow and the soil columns take turns every `lateral_step_seconds` (default 15
+minutes). In tests, taking turns only once an hour lost about 15 % of the seepage to
+streams; 15 minutes was within about 5 % of a much shorter step.
+
+#### Groundwater
+
+With `groundwater.enabled`, water draining through the column base enters a linear store
+under each cell and leaves it at a rate of storage / `residence_days`. This baseflow
+joins the stream at the first channel cell downhill. Without it, drainage leaves the
+model.
+
+#### Stream channel
+
+With `channel.enabled` (or `--outlet`), cells with an upslope area above
+`channel.threshold_km2` carry a stream:
+
+- overland flow reaching a channel cell enters the stream;
+- the stream drains the soil beside it when the water table is above the stream bed
+  (`bed_depth_m`); it never feeds water back;
+- flow is routed downstream as a kinematic wave with Manning's equation, in a wide
+  channel of width `width_coefficient_m` × area^`width_exponent`.
+
+Discharge (m³/s) is recorded at the outlet and at any gauge. With an outlet set, no water
+crosses the other edges of the catchment.
+
+#### Storm drains
+
+`simulation.storm_drain_share` is the share of sealed runoff that enters storm drains
+(0 to 1, default 0). Drains lead to the first stream cell downhill. If the stream is off, the
+water leaves the model as `storm_drain_outflow_mm`.
+
 #### Surface–subsurface coupling
 
-Each forcing step, water ponded on the cell (run-on and depression storage)
-first evaporates at the open-water rate PET; only the PET left over drives
-soil evaporation and transpiration.  The soil column is then offered rainfall
-plus the remaining ponded water, so routed water can re-infiltrate downslope.  Ponded water infiltrates first; what remains, plus
-any infiltration and saturation excess (e.g. lateral throughflow arriving at
-a saturated valley-bottom column), is routed.  Runoff and lateral outflow
-passed to the routing are averages over the step's substeps.
+Wet leaves and sealed ground use their share of PET first. Standing water (run-on and
+depression storage) evaporates next. Only the PET left over drives soil evaporation and transpiration. The column is then offered
+rain plus the remaining standing water, so routed water can infiltrate downslope.
+
+### Water balance
+
+`spatial_diagnostics.csv` holds the domain-mean balance of every step, in mm:
+
+`rainfall = soil_et + pond_evaporation + interception + sealed_evaporation
++ surface_outflow + channel_outflow + groundwater_outflow + storm_drain_outflow
++ changes in soil, surface, groundwater, channel, leaf and sealed storage`
+
+Without the groundwater store, `drainage` is a loss too. `balance_error_mm` is what is
+left over, and should be close to zero.
 
 ### Installation
 
@@ -802,7 +877,29 @@ python simulate_spatial.py \
 Use `--forcing-dir path/` instead of `--forcing` for spatially distributed
 forcing (directory of `rainfall_NNNNN.tif` / `pet_NNNNN.tif` pairs).
 
-Use `--gpu` to enable CuPy GPU acceleration (requires `pip install cupy`).
+To simulate a catchment with a stream, give its outlet in map coordinates. Points snap to
+the largest stream within two cells:
+
+```bash
+python simulate_spatial.py --dem dem.tif --forcing forcing.csv \
+  --config spatial_config_example.json \
+  --outlet 359500 521300 --gauge upper 358200 521900 --output-dir outputs_2d/
+```
+
+The run prints the catchment area it found, so check it. Normally water can leave at every
+edge of the data. If the DEM is **already cut to the catchment**, add `--dem-is-catchment`, or
+much of the area may appear to drain away over the cut edge. Coarse cells also blur the
+boundary. `--drainage-dem` takes a second DEM, such as one with streams burned in, that is used
+only for stream directions and the catchment outline.
+
+`--workers` sets the number of threads. The former `--gpu` option was removed: it gave
+different answers from the CPU.
+
+#### Sealed ground map (`--sealed`)
+
+A GeoTIFF of the sealed share of each cell (0 to 1). It replaces the vegetation-type values,
+and gaps keep them. Add `--sealed-percent` for maps in percent, such as Copernicus
+Imperviousness.
 
 #### Land-cover code map (`--lc-map`)
 
@@ -838,7 +935,7 @@ Each integer code maps to van Genuchten / Mualem parameters:
 | `flow_depth_NNNNN.npy` | Overland flow depth (m) at step N |
 | `flow_vx_NNNNN.npy` | East component of flow vector |
 | `flow_vy_NNNNN.npy` | North component of flow vector |
-| `spatial_diagnostics.csv` | Domain-mean diagnostics per timestep, including surface storage, surface outflow, run-on infiltration and ponded-water evaporation (mm) |
+| `spatial_diagnostics.csv` | Domain-mean diagnostics per timestep, with the full water balance (mm) and `discharge_<gauge>_m3_s` |
 | `soil_moisture.mp4` | Soil moisture animation (hillshade underlay) |
 | `overland_flow.mp4` | Flow depth + quiver-arrow animation |
 | `combined.mp4` | Side-by-side combined animation |
@@ -851,6 +948,14 @@ Key settings:
 | Key | Default | Description |
 |---|---|---|
 | `cell_size_m` | 50 | Grid cell size in metres |
+| `simulation.lower_boundary` | `limited_drainage` | See [Lower boundary](#lower-boundary) |
+| `simulation.base_conductivity_m_per_s` | 1e-8 | Fastest drainage through the column base (m/s) |
+| `simulation.interception`, `.sealed_surfaces` | on, on | See [Leaves and sealed ground](#leaves-and-sealed-ground) |
+| `simulation.sealed_storage_mm`, `.storm_drain_share` | 0.5, 0 | Film on sealed ground; share of its runoff that enters drains |
+| `lateral_ks_multiplier` | 1.0 | Lateral over vertical saturated conductivity |
+| `lateral_step_seconds` | 900 | Longest time between lateral exchanges |
+| `groundwater.enabled`, `.residence_days`, `.initial_storage_mm` | off, 60, 0 | Groundwater store |
+| `channel.enabled`, `.threshold_km2`, `.manning_n`, `.bed_depth_m` | off, 0.25, 0.05, 1.0 | Stream channel |
 | `fd8_exponent` | 1.1 | FD8 slope exponent (Freeman 1991) |
 | `darcy_weisbach_f_overrides` | `{}` | Per-name friction factor overrides |
 | `depression_storage_m` | 0.0 | Microtopographic depression storage (m) for vegetation types without a value |
@@ -867,6 +972,8 @@ a DEM from inside QGIS. It adds these options to the command-line workflow:
 - soil properties that vary with depth, from horizon rasters (`ks_0-5cm`,
   `theta_s_15-30cm`, …) or from regression equations (exponential, linear,
   power or a free-form expression, with constant or raster coefficients);
+- a catchment outlet and flow gauges picked on the map, with a stream, groundwater store,
+  leaf interception, sealed ground and storm drains;
 - land-cover presets for UKCEH LCM, ESA WorldCover and CORINE, with vegetation
   parameters editable in the dialog;
 - weather from a CSV file, a QGIS table, a series typed into the dialog, or
@@ -887,4 +994,4 @@ The supporting model modules are:
 `SoilProperties` fields may now be per-layer arrays, and
 `run_spatial_simulation` accepts per-cell soil profiles, an active-cell mask,
 a default vegetation type and a progress/cancel callback. It also returns the
-result grids. Existing CLI runs give the same results as before.
+result grids. The QGIS dialog does not offer the stream channel or groundwater yet.

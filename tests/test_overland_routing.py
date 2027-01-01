@@ -4,18 +4,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from simulate_soil_column import (
-    SimulationConfig,
-    SimulationState,
-    SoilProperties,
-    one_substep,
-    theta_from_head,
-)
 from simulate_spatial import SpatialConfig, _generate_synthetic_dem, run_spatial_simulation
 from spatial_utils import compute_fd8_weights, compute_slope_grid, update_flow_depth
 
 VEG_JSON = Path(__file__).resolve().parents[1] / "vegetation_types.json"
-LOAM = SoilProperties(theta_r=0.078, theta_s=0.43, alpha_per_m=3.6, n=1.56, ks_m_per_s=2.89e-6)
 CELL = 50.0
 MM_H = 1.0 / 1000.0 / 3600.0
 
@@ -83,17 +75,6 @@ def test_depression_storage_threshold():
     assert free[1, 0] < h[1, 0]
 
 
-def test_saturated_column_returns_saturation_excess():
-    sim = SimulationConfig(initial_head_m=0.0, default_dt_hours=1.0, max_substep_seconds=60.0,
-                           min_theta_buffer=0.002, slope_angle_deg=5.0, hillslope_flow_path_m=50.0)
-    head = np.zeros(10)
-    state = SimulationState(head_m=head, theta=theta_from_head(head, LOAM))
-    _, diag, _ = one_substep(state, LOAM, sim, 0.1, 0.05, 60.0, 20.0, 0.0, 0.002,
-                             lateral_inflow_m_per_s=1.0e-6)
-    assert diag["saturation_excess_flux_m_per_s"] > 0.0
-    assert diag["runoff_flux_m_per_s"] >= diag["saturation_excess_flux_m_per_s"]
-
-
 def _spatial(tmp_path, ds, **kw):
     cfg = SpatialConfig()
     cfg.column.nz, cfg.column.dz_m = 10, 0.05
@@ -150,9 +131,11 @@ def test_ponded_water_evaporates(tmp_path):
         render_animations=False, depression_storage_grid=np.full((6, 8), 0.05),
     )
     evap = res["cumulative_pond_evaporation_mm"]
-    # Ponded cells evaporate at PET (3 h × 0.5 mm/h), never more
-    assert evap.max() == pytest.approx(1.5)
-    assert np.all(evap <= 1.5 + 1e-9)
+    # Wet leaves and ponds share PET (3 h × 0.5 mm/h), never more
+    leaves = res["cumulative_interception_mm"]
+    np.testing.assert_allclose(leaves, 0.5)
+    assert (evap + leaves).max() == pytest.approx(1.5)
+    assert np.all(evap + leaves <= 1.5 + 1e-9)
     assert res["diagnostics"]["pond_evaporation_mm"].iloc[0] == 0.0
     d = res["diagnostics"]
     balance = (res["cumulative_runoff_mm"].mean() - res["cumulative_runon_infiltration_mm"].mean()

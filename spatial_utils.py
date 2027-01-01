@@ -33,8 +33,6 @@ try:
 except ImportError:  # pragma: no cover
     _RASTERIO_AVAILABLE = False
 
-_G = 9.81  # gravitational acceleration (m s⁻²)
-
 # 8-neighbour offsets (row_delta, col_delta)
 _NEIGHBOURS: list[tuple[int, int]] = [
     (-1, -1), (-1, 0), (-1, 1),
@@ -184,6 +182,20 @@ def read_raster_int(
     return data
 
 
+def read_raster_float(raster_path: Path, reference_meta: RasterMeta) -> np.ndarray:
+    """Read a continuous GeoTIFF (e.g. sealed share) and average it onto the
+    *reference_meta* grid.  Cells without data are NaN."""
+    _require_rasterio()
+    data = np.full((reference_meta.nrows, reference_meta.ncols), np.nan)
+    with rasterio.open(raster_path) as src:
+        reproject(
+            source=rasterio.band(src, 1), destination=data,
+            src_transform=src.transform, src_crs=src.crs, src_nodata=src.nodata,
+            dst_transform=reference_meta.transform, dst_crs=reference_meta.crs,
+            dst_nodata=np.nan, resampling=Resampling.average)
+    return data
+
+
 # ---------------------------------------------------------------------------
 # Vegetation / soil type mapping
 # ---------------------------------------------------------------------------
@@ -216,6 +228,11 @@ def load_vegetation_types(veg_types: "Path | dict") -> dict[str, object]:
             ),
             pet_scale=float(entry.get("pet_scale", base.pet_scale if base else 1.0)),
             description=entry.get("description", base.description if base else ""),
+            canopy_cover=float(entry.get("canopy_cover", base.canopy_cover if base else 1.0)),
+            stress_heads_m=tuple(float(v) for v in entry.get(
+                "stress_heads_m", base.stress_heads_m if base else VegetationType("", 0.0).stress_heads_m)),
+            **{key: float(entry.get(key, getattr(base, key) if base else 0.0)) for key in (
+                "interception_capacity_mm", "wet_canopy_evaporation_mm_h", "sealed_fraction")},
         )
     return veg_lib
 
@@ -514,80 +531,9 @@ def fd8_route_flux(
     return inflow
 
 
-def compute_flow_vectors(
-    flux: np.ndarray,
-    weights: np.ndarray,
-    cell_size_m: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute (vx, vy) flow-vector components from FD8 weights × flux for
-    visualisation purposes.
-
-    Returns
-    -------
-    vx, vy : (nrows, ncols) arrays — x (east) and y (north) components
-    """
-    # Column/row offsets for each of the 8 neighbours
-    _DC = np.array([-1, 0, 1, -1, 1, -1, 0, 1], dtype=float)
-    _DR = np.array([-1, -1, -1, 0, 0, 1, 1, 1], dtype=float)
-
-    vx = np.zeros_like(flux)
-    vy = np.zeros_like(flux)
-    for k in range(8):
-        w = weights[:, :, k] * flux
-        vx += w * _DC[k]
-        vy += w * (-_DR[k])  # row increases downward → flip for north-up
-
-    return vx, vy
-
-
 # ---------------------------------------------------------------------------
 # Darcy–Weisbach overland flow
 # ---------------------------------------------------------------------------
-
-def darcy_weisbach_velocity(
-    flow_depth_m: np.ndarray,
-    slope: np.ndarray,
-    f_grid: np.ndarray,
-) -> np.ndarray:
-    """Compute overland flow velocity using Darcy–Weisbach.
-
-    v = sqrt(8 g R S / f)
-
-    where hydraulic radius R = flow depth h (thin sheet-flow assumption),
-    S = slope (dimensionless), f = friction factor.
-
-    Returns
-    -------
-    velocity : (nrows, ncols) array in m/s (zero where depth or slope ≤ 0)
-    """
-    h = np.maximum(flow_depth_m, 0.0)
-    S = np.maximum(slope, 1.0e-6)
-    f = np.maximum(f_grid, 1.0e-6)
-    v = np.sqrt(8.0 * _G * h * S / f)
-    v = np.where(h <= 0.0, 0.0, v)
-    return v
-
-
-def estimate_stable_overland_dt_seconds(
-    velocity: np.ndarray,
-    cell_size_m: float,
-    max_dt_s: float,
-    cfl_safety: float = 0.5,
-    min_dt_s: float = 0.1,
-) -> float:
-    """Estimate a CFL-stable timestep for the explicit FD8 overland-flow update.
-
-    The explicit continuity scheme in :func:`update_flow_depth` is only stable
-    when a cell cannot drain more water than it holds within one substep, i.e.
-    ``velocity * dt / cell_size_m <= 1``.  Returns ``max_dt_s`` unchanged when
-    there is no flow (velocity is zero everywhere).
-    """
-    v_max = float(np.max(velocity)) if velocity.size else 0.0
-    if v_max <= 0.0:
-        return max_dt_s
-    dt_cfl = cfl_safety * cell_size_m / v_max
-    return float(np.clip(dt_cfl, min_dt_s, max_dt_s))
-
 
 def update_flow_depth(
     flow_depth_m: np.ndarray,
@@ -647,87 +593,63 @@ def update_flow_depth(
     -------
     new_depth, vx, vy : updated depth array and time-averaged flow vectors
     """
-    h = np.maximum(flow_depth_m, 0.0)
-    nrows, ncols = h.shape
-    storage = np.broadcast_to(np.maximum(depression_storage_m, 0.0), h.shape)
-    inactive = None if active_mask is None else ~np.asarray(active_mask, dtype=bool)
-    if inactive is not None:
-        h = np.where(inactive, 0.0, h)
+    depth, vx, vy, _ = route_surface_water(
+        flow_depth_m, runoff_flux, slope_grid, f_grid, fd8_weights, cell_size_m, dt_s,
+        cfl_safety=cfl_safety, min_substep_seconds=min_substep_seconds, dem=dem,
+        depression_storage_m=depression_storage_m, active_mask=active_mask, fd8_exponent=fd8_exponent,
+    )
+    return depth, vx, vy
 
-    boundary = np.zeros((nrows, ncols), dtype=bool)
-    boundary[0, :] = boundary[-1, :] = True
-    boundary[:, 0] = boundary[:, -1] = True
 
-    dist = cell_size_m * _DIST_MULT
-    vx_accum = np.zeros_like(h)
-    vy_accum = np.zeros_like(h)
+def route_surface_water(
+    flow_depth_m: np.ndarray,
+    runoff_flux: np.ndarray,
+    slope_grid: np.ndarray,
+    f_grid: np.ndarray,
+    fd8_weights: Optional[np.ndarray],
+    cell_size_m: float,
+    dt_s: float,
+    cfl_safety: float = 0.5,
+    min_substep_seconds: float = 0.1,
+    dem: Optional[np.ndarray] = None,
+    depression_storage_m: "float | np.ndarray" = 0.0,
+    active_mask: Optional[np.ndarray] = None,
+    fd8_exponent: float = 1.1,
+    channel_mask: Optional[np.ndarray] = None,
+    closed_boundary: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """:func:`update_flow_depth` with a stream network.
 
-    remaining_s = dt_s
-    n_iter = 0
-    while remaining_s > 1.0e-9:
-        n_iter += 1
-        if n_iter > 100_000:
-            warnings.warn("update_flow_depth: exceeded max substeps, truncating.")
-            break
+    Surface water reaching a cell of *channel_mask* enters the stream; the
+    fourth return value is that depth (m) per cell.  With *closed_boundary* no
+    water crosses into inactive cells or off the grid.
+    """
+    from catchment import route_overland
 
-        if dem is not None:
-            grads = _neighbour_gradients(dem + h, cell_size_m)
-            weights = _fd8_weights_from_gradients(grads, fd8_exponent)
-            # Slope along the routed flow directions, and the drop to the
-            # lowest neighbour (limits outflow so the water surface cannot
-            # overshoot below its receivers within a substep)
-            route_slope = np.sum(weights * grads, axis=2)
-            max_drop = np.max(np.maximum(grads, 0.0) * dist, axis=2)
-        else:
-            weights = fd8_weights
-            route_slope = slope_grid
-            max_drop = None
+    shape = np.shape(flow_depth_m)
+    n = int(np.prod(shape))
 
-        has_receiver = weights.sum(axis=2) > 0.0
-        outlet = boundary & ~has_receiver
-        slope = np.where(outlet, slope_grid, route_slope)
+    def flat(a, dtype=float):
+        return np.array(np.broadcast_to(a, shape), dtype=dtype).ravel()
 
-        mobile = np.maximum(h - storage, 0.0)
-        mobile = np.where(has_receiver | outlet, mobile, 0.0)
-        velocity = darcy_weisbach_velocity(mobile, slope, f_grid)
-        sub_dt = estimate_stable_overland_dt_seconds(
-            velocity, cell_size_m, remaining_s, cfl_safety, min_substep_seconds
-        )
-        # Also respect CFL at the depth reached by the end of the substep, so
-        # a dry (zero-velocity) surface is not advanced over the whole step
-        # in one go while runoff is being added
-        for _ in range(2):
-            mobile_end = np.maximum(h + runoff_flux * sub_dt - storage, 0.0)
-            mobile_end = np.where(has_receiver | outlet, mobile_end, 0.0)
-            sub_dt = estimate_stable_overland_dt_seconds(
-                darcy_weisbach_velocity(mobile_end, slope, f_grid),
-                cell_size_m, sub_dt, cfl_safety, min_substep_seconds,
-            )
-
-        # Depth of water leaving each cell this substep (m), never more than
-        # the mobile depth
-        out_depth = np.minimum(velocity * mobile / cell_size_m * sub_dt, mobile)
-        if max_drop is not None:
-            out_depth = np.where(has_receiver, np.minimum(out_depth, 0.5 * max_drop), out_depth)
-        outflow_rate = out_depth / sub_dt
-
-        # Inflow from upslope cells (outlet outflow has no receiver and leaves)
-        inflow_rate = fd8_route_flux(outflow_rate, weights)
-
-        # Continuity: dh/dt = runoff_flux + inflow - outflow
-        h = h + sub_dt * (runoff_flux + inflow_rate - outflow_rate)
-        h = np.maximum(h, 0.0)
-        if inactive is not None:
-            h = np.where(inactive, 0.0, h)
-
-        vx, vy = compute_flow_vectors(outflow_rate, weights, cell_size_m)
-        vx_accum += vx * sub_dt
-        vy_accum += vy * sub_dt
-        remaining_s -= sub_dt
-
-    vx_accum /= dt_s
-    vy_accum /= dt_s
-    return h, vx_accum, vy_accum
+    active = np.ones(n, bool) if active_mask is None else flat(active_mask, bool)
+    channel = np.zeros(n, bool) if channel_mask is None else flat(channel_mask, bool)
+    h = np.where(active, np.maximum(flat(flow_depth_m), 0.0), 0.0)
+    storage = np.maximum(flat(depression_storage_m), 0.0)
+    vx, vy, captured = np.zeros(n), np.zeros(n), np.zeros(n)
+    source = np.where(active, flat(runoff_flux), 0.0)
+    # Nothing can move: skip the routing
+    if not channel.any() and np.all(h + source * dt_s <= storage):
+        return (h + source * dt_s).reshape(shape), vx.reshape(shape), vy.reshape(shape), captured.reshape(shape)
+    weights = np.zeros((n, 8)) if dem is not None else np.array(fd8_weights, dtype=float).reshape(n, 8)
+    done = route_overland(
+        h, source, flat(dem if dem is not None else 0.0), flat(slope_grid), weights, dem is not None,
+        flat(f_grid), storage, active, channel, bool(closed_boundary), shape[0], shape[1],
+        float(cell_size_m), float(dt_s), float(cfl_safety), float(min_substep_seconds),
+        float(fd8_exponent), vx, vy, captured)
+    if not done:
+        warnings.warn("Overland routing exceeded the sub-step limit; the step is incomplete.")
+    return h.reshape(shape), vx.reshape(shape), vy.reshape(shape), captured.reshape(shape)
 
 
 def fill_nodata_nearest(grid: np.ndarray, valid: np.ndarray, max_iter: int = 10000) -> np.ndarray:
